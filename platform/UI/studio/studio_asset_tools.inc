@@ -378,7 +378,9 @@ void asset_dialogs(Tab &t) {
     batch_import_dialog(t);
     replace_artwork_dialog(t);
     canvas_resize_dialog(t);
-    if (t.import_requested) { ImGui::OpenPopup("Import IMG artwork"); t.import_requested = false; }
+    if (t.import_requested && !ImGui::IsPopupOpen("Import raster artwork")) {
+        ImGui::OpenPopup("Import IMG artwork"); t.import_requested = false;
+    }
     if (t.palette_requested) { ImGui::OpenPopup("Palette editor"); t.palette_requested = false; }
     if (t.block_requested) { ImGui::OpenPopup("Block editor"); t.block_requested = false; }
     asset_modal_size(780, 560);

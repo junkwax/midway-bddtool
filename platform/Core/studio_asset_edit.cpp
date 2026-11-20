@@ -317,6 +317,50 @@ bool Document::set_image_pixels(int id, const std::vector<uint8_t> &pixels, std:
     begin("Edit block pixels"); state_.assets = bank; touch(); commit(); error.clear(); return true;
 }
 
+bool Document::set_image_pixels_batch(const std::vector<std::pair<int, std::vector<uint8_t>>> &replacements,
+                                      std::string &error) {
+    error.clear();
+    if (active_ || replacements.empty()) {
+        error = "Choose artwork to replace and finish the current edit.";
+        return false;
+    }
+    auto bank = std::make_shared<AssetBank>(*state_.assets);
+    std::set<int> seen;
+    bool changed = false;
+    for (const auto &[id, pixels] : replacements) {
+        size_t slot = 0;
+        const auto *source = image(id, &slot);
+        if (!source || !seen.insert(id).second || source->pix.size() != pixels.size()) {
+            error = "Image " + std::to_string(id) + " is missing, repeated, or has different dimensions.";
+            return false;
+        }
+        std::set<int> palettes;
+        if (slot < bank->default_palettes.size()) palettes.insert(bank->default_palettes[slot]);
+        for (const auto &p : state_.objects) if (p.object.ii == id) palettes.insert(p.object.fl);
+        for (const auto &group : state_.groups)
+            for (const auto &item : group.items) if (item.image == id) palettes.insert(item.palette);
+        const int highest = pixels.empty() ? 0 : *std::max_element(pixels.begin(), pixels.end());
+        for (int palette : palettes) {
+            if (palette < 0 || palette >= (int)bank->data.palettes.size() ||
+                bank->data.palettes[palette].count <= highest) {
+                error = "Image " + std::to_string(id) + " uses a color index missing from one of its palettes.";
+                return false;
+            }
+        }
+        if (pixels != source->pix) {
+            bank->data.images[slot].pix = pixels;
+            changed = true;
+        }
+    }
+    if (changed) {
+        begin("Replace artwork from PNG batch");
+        state_.assets = std::move(bank);
+        touch();
+        commit();
+    }
+    return true;
+}
+
 bool Document::replace_image(int id, int width, int height, const std::vector<uint8_t> &pixels,
                              std::string &error) {
     error.clear(); size_t slot = 0; const auto *im = image(id, &slot);

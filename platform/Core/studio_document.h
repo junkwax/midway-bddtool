@@ -187,6 +187,8 @@ class Document {
     bool set_palette(int palette, const BddCorePalette &colors, std::string &error);
     bool copy_palette_for_image(int image_id, int palette, std::string &error, int &new_palette);
     bool set_image_pixels(int image_id, const std::vector<uint8_t> &pixels, std::string &error);
+    bool set_image_pixels_batch(const std::vector<std::pair<int, std::vector<uint8_t>>> &replacements,
+                                std::string &error);
     bool replace_image(int image_id, int width, int height, const std::vector<uint8_t> &pixels,
                        std::string &error);
     // Signed edge changes: positive pads transparency, negative trims it.

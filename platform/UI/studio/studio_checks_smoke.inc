@@ -32,6 +32,9 @@ struct ChecksSmoke {
         if (frame == 20 || frame == 21) io.AddMouseButtonEvent(0, frame == 20);
         if (frame == 23) t.document.erase({target});
         if (frame == 25) t.document.undo();
+        if (frame == 27) app.page = 0;
+        if (frame == 28 || frame == 29) move(app.smoke_stage_checks);
+        if (frame == 29 || frame == 30) io.AddMouseButtonEvent(0, frame == 29);
     }
     bool check(App &app, int frame) {
         auto &t = *app.tab(); bool ok = app.error.empty() && t.document.state().assets == original;
@@ -55,9 +58,10 @@ struct ChecksSmoke {
         }
         if (frame == 24 || frame == 26) ok &= t.check_revision == t.document.state().revision;
         if (frame == 26) ok &= t.document.dirty() == was_dirty;
+        if (frame == 31) ok &= app.smoke_hud_findings == 3;
         if (!ok) std::fprintf(stderr, "Checks UI failed at frame %d: %s (errors %d, warnings %d, visible %d, page %d)\n",
             frame, app.error.c_str(), t.info_errors, t.info_warnings, app.check_visible_count, app.page);
-        if (frame == 27 && ok) std::fprintf(stderr, "Checks UI: filters, locate framing, artwork navigation, report and undo cache passed at 900x640.\n");
+        if (frame == 31 && ok) std::fprintf(stderr, "Checks UI: filters, locate framing, artwork navigation, report, undo cache and Stage HUD passed at 900x640.\n");
         return ok;
     }
 };

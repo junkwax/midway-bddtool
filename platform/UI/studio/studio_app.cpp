@@ -82,9 +82,17 @@ struct CompareView {
     float split = .5f, blink = .5f, opacity = .5f;
 };
 struct Tab {
-    struct ImportFile { std::string path, problem; int width = 0, height = 0; bool selected = false; };
+    struct ImportFile {
+        std::string path, problem;
+        int width = 0, height = 0;
+        bool selected = false;
+        int image = -1, palette = -1;
+        uint64_t original = 0;
+    };
     std::vector<ImportFile> batch_files;
     std::string batch_folder, batch_error;
+    bool batch_replacing = false;
+    std::vector<std::pair<int, std::vector<uint8_t>>> batch_replacements;
     bool batch_requested = false, batch_reuse = true;
     AssetBank batch_input;
     std::shared_ptr<const AssetBank> batch_before, batch_preview;
@@ -434,6 +442,8 @@ class App {
     float export_section_y = 0;
     Point check_locate_point, check_artwork_point, check_report_point, camera_scan_point, camera_jump_point;
     Point smoke_budget_toggle;
+    Point smoke_stage_checks;
+    size_t smoke_hud_findings = 0;
     Point smoke_canvas_resize, smoke_apply_resize;
     double smoke_budget_ms = 0;
     size_t smoke_budget_outlines = 0;
@@ -623,10 +633,55 @@ class App {
         }
     }
     void import_dialog() {
-        char path[1024] = {};
-        if (file_dialog_open("Import PNG or IMG artwork", "Artwork (PNG, IMG, TGA, BMP)\0*.png;*.PNG;*.img;*.IMG;*.tga;*.bmp\0All files\0*.*\0", path,
-                             sizeof path))
-            import_image(path);
+        auto paths = file_dialog_open_multiple("Import PNG or IMG artwork",
+            "Artwork (PNG, IMG, TGA, BMP)\0*.png;*.PNG;*.img;*.IMG;*.tga;*.TGA;*.bmp;*.BMP\0");
+        import_selected_files(paths);
+    }
+    void import_selected_files(const std::vector<std::string> &paths) {
+        if (paths.empty()) return;
+        std::vector<fs::path> rasters;
+        std::vector<std::string> libraries;
+        std::set<std::string> seen;
+        for (const auto &chosen : paths) {
+            if (!seen.insert(chosen).second) continue;
+            auto path = fs::u8path(chosen);
+            auto ext = path.extension().u8string();
+            for (auto &c : ext) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+            if (ext == ".img") libraries.push_back(chosen);
+            else if (ext == ".png" || ext == ".tga" || ext == ".bmp") rasters.push_back(path);
+            else { error = "Choose PNG, TGA, BMP or IMG artwork."; return; }
+        }
+        if (rasters.size() > 2048 || libraries.size() > 256) {
+            error = "Select up to 2048 raster files and 256 IMG libraries at a time.";
+            return;
+        }
+        if (rasters.size() + libraries.size() == 1) {
+            import_image(rasters.empty() ? libraries.front() : rasters.front().u8string());
+            return;
+        }
+        if (!rasters.empty()) open_import_files(rasters, "Files selected in the artwork picker", true);
+        if (libraries.empty()) return;
+        if (!tab()) add(Document::empty());
+        cancel_gesture();
+        AnimationLibrary combined;
+        combined.path = std::to_string(libraries.size()) + " selected IMG libraries";
+        for (const auto &path : libraries) {
+            auto library = inspect_animation_library(path);
+            if (!library.error.empty())
+                combined.images.push_back({fs::u8path(path).filename().u8string(), library.error,
+                                           0, 0, 0, 0, 0, path, false});
+            else
+                for (auto &image : library.images) combined.images.push_back(std::move(image));
+            if (combined.images.size() > 4096) {
+                error = "Select fewer IMG libraries. Review supports up to 4096 entries.";
+                return;
+            }
+        }
+        auto &t = *tab();
+        t.import_selected.assign(combined.images.size(), 0);
+        t.import_library = std::make_unique<AnimationLibrary>(std::move(combined));
+        t.import_filter.Clear();
+        t.import_requested = true;
     }
     void import_img_folder_dialog() {
         char path[2048] = {};
@@ -957,7 +1012,7 @@ class App {
                     }
                     ImGui::EndMenu();
                 }
-                if (ImGui::MenuItem("Import PNG / IMG artwork..."))
+                if (ImGui::MenuItem("Import artwork files..."))
                     import_dialog();
                 if (ImGui::MenuItem("Import artwork folder...")) import_folder_dialog();
                 if (ImGui::MenuItem("Import IMG folder...")) import_img_folder_dialog();
@@ -1008,7 +1063,7 @@ class App {
                 ImGui::EndMenu();
             }
             if (ImGui::BeginMenu("Assets")) {
-                if (ImGui::MenuItem("Import PNG / IMG...")) import_dialog();
+                if (ImGui::MenuItem("Import artwork files...")) import_dialog();
                 if (ImGui::MenuItem("Import artwork folder...")) import_folder_dialog();
                 if (ImGui::MenuItem("Import IMG folder...")) import_img_folder_dialog();
                 if (ImGui::MenuItem("Review IMG dependencies from LOD...")) import_lod_dialog();
@@ -1023,6 +1078,9 @@ class App {
                     export_current_artwork_png(*t);
                 if (ImGui::MenuItem("Export selected artwork as indexed TGA...", nullptr, false, available)) export_asset_tga(*t);
                 if (ImGui::MenuItem("Export artwork sheet...", nullptr, false, available)) request_sprite_sheet(*t);
+                if (ImGui::MenuItem("Export selected PNGs...", nullptr, false, available && !t->selected_assets.empty()))
+                    export_png_batch(*t);
+                if (ImGui::MenuItem("Reimport edited PNGs...", nullptr, false, available)) reimport_png_batch(*t);
                 ImGui::EndMenu();
             }
             bool help_menu = ImGui::BeginMenu("Help");
@@ -1988,7 +2046,7 @@ class App {
         ImGui::SameLine();
         if (ImGui::Button("Import...")) ImGui::OpenPopup("asset-import-menu");
         if (ImGui::BeginPopup("asset-import-menu")) {
-            if (ImGui::MenuItem("PNG / IMG file...")) import_dialog();
+            if (ImGui::MenuItem("PNG / TGA / BMP / IMG files...")) import_dialog();
             if (ImGui::MenuItem("PNG / TGA / BMP folder...")) import_folder_dialog();
             if (ImGui::MenuItem("IMG folder...")) import_img_folder_dialog();
             if (ImGui::MenuItem("IMG dependencies from LOD...")) import_lod_dialog();
@@ -4540,6 +4598,8 @@ class App {
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Show the current camera's T-unit and Wolf estimates and outline its five highest-cost static blocks.");
         ImGui::EndDisabled();
+        ImGui::SameLine();
+        stage_checks_hud(t);
         if (ImGui::Button("Floor...")) open_floor(t);
         floor_open_point = item_center();
         ImGui::SameLine();

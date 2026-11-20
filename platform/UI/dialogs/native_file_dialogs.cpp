@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <sstream>
 #include <string>
 
 #ifdef _WIN32
@@ -85,8 +86,8 @@ void set_file_types(IFileDialog &dialog, const char *filter)
     if (!types.empty()) dialog.SetFileTypes(static_cast<UINT>(types.size()), types.data());
 }
 
-std::string show_windows_dialog(DialogKind kind, const char *title, const char *filter,
-                                const char *extension, const std::string &suggested)
+std::vector<std::string> show_windows_dialog(DialogKind kind, const char *title, const char *filter,
+                                            const char *extension, const std::string &suggested, bool multiple)
 {
     IFileDialog *dialog = nullptr;
     const auto &class_id = kind == DialogKind::Save ? CLSID_FileSaveDialog : CLSID_FileOpenDialog;
@@ -106,6 +107,7 @@ std::string show_windows_dialog(DialogKind kind, const char *title, const char *
     options |= FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_PATHMUSTEXIST;
     if (kind == DialogKind::Folder) options |= FOS_PICKFOLDERS;
     if (kind == DialogKind::Open) options |= FOS_FILEMUSTEXIST;
+    if (multiple) options |= FOS_ALLOWMULTISELECT;
     if (kind == DialogKind::Save) options |= FOS_OVERWRITEPROMPT;
     dialog->SetOptions(options);
     if (kind != DialogKind::Folder) set_file_types(*dialog, filter);
@@ -124,20 +126,45 @@ std::string show_windows_dialog(DialogKind kind, const char *title, const char *
         if (name.has_filename()) dialog->SetFileName(name.filename().c_str());
     }
 
-    std::string path;
+    std::vector<std::string> paths;
+    auto add_path = [&](IShellItem *item) {
+        wchar_t *filename = nullptr;
+        if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &filename))) return false;
+        auto path = to_narrow(filename);
+        CoTaskMemFree(filename);
+        if (path.empty()) return false;
+        paths.push_back(std::move(path));
+        return true;
+    };
     if (SUCCEEDED(dialog->Show(GetActiveWindow()))) {
-        IShellItem *item = nullptr;
-        if (SUCCEEDED(dialog->GetResult(&item))) {
-            wchar_t *filename = nullptr;
-            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &filename))) {
-                path = to_narrow(filename);
-                CoTaskMemFree(filename);
+        if (multiple) {
+            IFileOpenDialog *open = nullptr;
+            if (SUCCEEDED(dialog->QueryInterface(IID_PPV_ARGS(&open)))) {
+                IShellItemArray *items = nullptr;
+                if (SUCCEEDED(open->GetResults(&items))) {
+                    DWORD count = 0;
+                    items->GetCount(&count);
+                    for (DWORD i = 0; i < count; ++i) {
+                        IShellItem *item = nullptr;
+                        if (FAILED(items->GetItemAt(i, &item))) { paths.clear(); break; }
+                        const bool ok = add_path(item);
+                        item->Release();
+                        if (!ok) { paths.clear(); break; }
+                    }
+                    items->Release();
+                }
+                open->Release();
             }
-            item->Release();
+        } else {
+            IShellItem *item = nullptr;
+            if (SUCCEEDED(dialog->GetResult(&item))) {
+                add_path(item);
+                item->Release();
+            }
         }
     }
     dialog->Release();
-    return path;
+    return paths;
 }
 #else
 std::string shell_arg(const std::string &value)
@@ -182,7 +209,7 @@ int run_picker(const std::string &command, std::string &path)
 }
 
 std::string show_desktop_dialog(DialogKind kind, const char *title, const char *filter,
-                                const std::string &suggested, const fs::path &history)
+                                const std::string &suggested, const fs::path &history, bool multiple)
 {
     fs::path folder = last_folder(history);
     const fs::path name = suggested;
@@ -192,6 +219,7 @@ std::string show_desktop_dialog(DialogKind kind, const char *title, const char *
     std::string zenity = "zenity --file-selection --title=" + shell_arg(title);
     if (kind == DialogKind::Save) zenity += " --save --confirm-overwrite";
     if (kind == DialogKind::Folder) zenity += " --directory";
+    if (multiple) zenity += " --multiple --separator=" + shell_arg("\n");
     if (!start.empty()) zenity += " --filename=" + shell_arg(start.string());
 
     std::string kde_filters;
@@ -217,11 +245,42 @@ std::string show_desktop_dialog(DialogKind kind, const char *title, const char *
                        : "kdialog --getopenfilename";
         kde += " " + shell_arg(start.empty() ? "." : start.string());
         if (!kde_filters.empty()) kde += " " + shell_arg(kde_filters);
+        if (multiple) kde += " --multiple --separate-output";
         status = run_picker(kde + " --title " + shell_arg(title), path);
     }
     return status == 0 ? path : std::string{};
 }
 #endif
+
+std::vector<std::string> browse_paths(DialogKind kind, const char *title, const char *filter,
+                                     const char *extension, const std::string &suggested, bool multiple)
+{
+    if (!title) title = kind == DialogKind::Save ? "Save" : kind == DialogKind::Folder ? "Select folder" : "Open";
+#ifdef _WIN32
+    const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (FAILED(init)) return {};
+    auto paths = show_windows_dialog(kind, title, filter, extension, suggested, multiple);
+    CoUninitialize();
+#else
+    const auto history = history_file(kind, title);
+    auto result = show_desktop_dialog(kind, title, filter, suggested, history, multiple);
+    std::vector<std::string> paths;
+    if (!result.empty() && multiple) {
+        std::istringstream input(std::move(result));
+        std::string path;
+        while (std::getline(input, path)) if (!path.empty()) paths.push_back(std::move(path));
+    } else if (!result.empty()) paths.push_back(std::move(result));
+    if (!history.empty() && !paths.empty()) {
+        std::error_code ec;
+        const auto chosen = fs::absolute(paths.front(), ec);
+        const auto folder = kind == DialogKind::Folder ? chosen : chosen.parent_path();
+        if (!ec && fs::is_directory(folder, ec))
+            std::ofstream(history) << folder.string() << '\n';
+    }
+#endif
+    if (kind == DialogKind::Save && !paths.empty()) append_default_ext(paths.front(), extension);
+    return paths;
+}
 
 bool browse(DialogKind kind, const char *title, const char *filter, const char *extension,
             char *out, int outsz)
@@ -229,35 +288,19 @@ bool browse(DialogKind kind, const char *title, const char *filter, const char *
     if (!out || outsz <= 0) return false;
     const std::string suggested = kind == DialogKind::Save ? out : "";
     out[0] = '\0';
-    if (!title) title = kind == DialogKind::Save ? "Save" : kind == DialogKind::Folder ? "Select folder" : "Open";
-#ifdef _WIN32
-    const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    if (FAILED(init)) return false;
-    std::string path = show_windows_dialog(kind, title, filter, extension, suggested);
-    CoUninitialize();
-#else
-    const auto history = history_file(kind, title);
-    std::string path = show_desktop_dialog(kind, title, filter, suggested, history);
-#endif
-    if (path.empty()) return false;
-    if (kind == DialogKind::Save) append_default_ext(path, extension);
-    if (!copy_result(path, out, outsz)) return false;
-#ifndef _WIN32
-    if (!history.empty()) {
-        std::error_code ec;
-        const auto chosen = fs::absolute(path, ec);
-        const auto folder = kind == DialogKind::Folder ? chosen : chosen.parent_path();
-        if (!ec && fs::is_directory(folder, ec))
-            std::ofstream(history) << folder.string() << '\n';
-    }
-#endif
-    return true;
+    const auto paths = browse_paths(kind, title, filter, extension, suggested, false);
+    return !paths.empty() && copy_result(paths.front(), out, outsz);
 }
 } // namespace
 
 bool file_dialog_open(const char *title, const char *filter, char *out, int outsz)
 {
     return browse(DialogKind::Open, title, filter, nullptr, out, outsz);
+}
+
+std::vector<std::string> file_dialog_open_multiple(const char *title, const char *filter)
+{
+    return browse_paths(DialogKind::Open, title, filter, nullptr, {}, true);
 }
 
 bool file_dialog_save_ext(const char *title, const char *filter, const char *default_ext,

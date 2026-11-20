@@ -26,6 +26,69 @@
         }
         page = 0;
     }
+    void view_issue_camera(Tab &t, const Issue &issue) {
+        cancel_gesture(); t.selected.clear(); t.focus_object = 0;
+        t.source = false; t.solo = -1; t.camera_preview = true;
+        t.camera = issue.camera; t.fit = true; page = 0;
+    }
+    void stage_checks_hud(Tab &t) {
+        const auto &s = t.document.state();
+        const std::string button = "Checks " + std::to_string(t.info_errors) + " / " +
+            std::to_string(t.info_warnings) + "###stage-checks";
+        if (t.info_errors || t.info_warnings)
+            ImGui::PushStyleColor(ImGuiCol_Text, t.info_errors ? ImVec4(.98f, .48f, .42f, 1)
+                                                             : ImVec4(.85f, .73f, .47f, 1));
+        if (ImGui::Button(button.c_str())) ImGui::OpenPopup("Stage checks");
+        if (!smoke_dir.empty()) {
+            smoke_stage_checks = item_center();
+            smoke_hud_findings = 0;
+        }
+        if (t.info_errors || t.info_warnings) ImGui::PopStyleColor();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%d errors, %d warnings. Open to see what to fix first.", t.info_errors, t.info_warnings);
+        if (!ImGui::BeginPopup("Stage checks")) return;
+        if (!smoke_dir.empty()) smoke_hud_findings = std::min<size_t>(3, t.check_issues.size());
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 430);
+        ImGui::Text("%d errors  |  %d warnings", t.info_errors, t.info_warnings);
+        if (t.check_issues.empty()) ImGui::TextDisabled("No current static findings");
+        for (size_t i = 0; i < std::min<size_t>(3, t.check_issues.size()); ++i) {
+            const auto &issue = t.check_issues[i];
+            ImGui::PushID((int)i);
+            ImGui::Separator();
+            ImGui::TextColored(issue.error ? ImVec4(.98f, .48f, .42f, 1) : ImVec4(.85f, .73f, .47f, 1),
+                               "%s / %s", issue.error ? "Error" : "Review", issue_group_name(issue.group));
+            ImGui::TextWrapped("%s", issue.message.c_str());
+            ImGui::TextWrapped("%s", issue.next_step.c_str());
+            if (issue.has_camera && ImGui::SmallButton("View camera")) {
+                view_issue_camera(t, issue);
+                ImGui::CloseCurrentPopup();
+            }
+            if ((issue.object || issue.plane >= 0) && ImGui::SmallButton(issue.object ? "Locate placement" : "Open layer")) {
+                locate_issue(t, issue);
+                ImGui::CloseCurrentPopup();
+            }
+            if (issue.image_slot >= 0 && ImGui::SmallButton("Open artwork")) {
+                t.asset = issue.image_slot; t.reveal_asset = true; search[0] = 0; page = 1;
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::PopID();
+        }
+        const bool scan_current = t.camera_check && camera_check_current(*t.camera_check, s, t.camera_check_options);
+        ImGui::Separator();
+        if (s.has_bdb) {
+            ImGui::TextDisabled("%s", t.camera_check_job.valid() ? "Camera scan running" :
+                 scan_current ? "Camera range checked" : "Camera range needs a fresh scan");
+            ImGui::BeginDisabled(t.camera_check_job.valid());
+            if (ImGui::SmallButton("Scan camera range")) start_camera_check(t);
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+        }
+        if (ImGui::SmallButton("Open Build & Check")) {
+            t.check_filter.Clear(); t.check_group = t.check_severity = 0; page = 2;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::PopTextWrapPos();
+        ImGui::EndPopup();
+    }
     bool export_check_current(const Tab &t) const {
         if (!t.game_export || !t.export_check) return false;
         const auto &p = *t.game_export; const auto &c = *t.export_check;
@@ -195,9 +258,7 @@
             if (issue.has_camera) {
                 ImGui::TextDisabled("Sample camera: %.0f, %.0f", issue.camera.x, issue.camera.y);
                 if (ImGui::SmallButton("View camera")) {
-                    cancel_gesture(); t.selected.clear(); t.focus_object = 0;
-                    t.source = false; t.solo = -1; t.camera_preview = true;
-                    t.camera = issue.camera; t.fit = true; page = 0;
+                    view_issue_camera(t, issue);
                     toast("Sampled camera selected. Hidden artwork remains hidden in the editor.");
                 }
                 if (shown == 1) camera_jump_point = item_center();
