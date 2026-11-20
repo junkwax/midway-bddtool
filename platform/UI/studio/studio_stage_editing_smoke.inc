@@ -49,6 +49,21 @@ struct StageEditingSmoke {
             saved = doc.undo() && doc.set_object_z({clicked}, 79) &&
                     doc.save((fs::u8path(app.smoke_dir) / "New Stage.BDB").u8string(), app.error);
         }
+        if (frame == 24) {
+            const auto scene = t.document.scene();
+            const auto p = std::find_if(scene.begin(), scene.end(), [&](const SceneItem &item) { return item.id == clicked; });
+            if (p != scene.end())
+                move(t.view.to_screen({p->rect.x + 10, p->rect.y + 10}, {app.canvas_rect.x, app.canvas_rect.y}));
+        }
+        if (frame == 25 || frame == 26) io.AddMouseButtonEvent(1, frame == 25);
+        if (frame == 27) move(app.smoke_canvas_resize);
+        if (frame == 28 || frame == 29 || frame == 32 || frame == 33)
+            io.AddMouseButtonEvent(0, frame == 28 || frame == 32);
+        if (frame == 30) {
+            t.resize_width = 76;
+            t.resize_height = 95;
+        }
+        if (frame == 31 || frame == 32) move(app.smoke_apply_resize);
     }
 
     bool check(App &app, int frame) {
@@ -78,10 +93,18 @@ struct StageEditingSmoke {
             const auto *restacked = reopened.object(clicked);
             ok = ok && restacked && ((restacked->object.wx >> 8) & 0xff) == 79;
         }
+        if (frame == 29)
+            ok = t.resize_target.kind == ResizeKind::Placement && t.resize_target.id == clicked &&
+                 t.resize_width == 128 && t.resize_height == 160;
+        if (frame == 34) {
+            const auto *placement = doc.object(clicked);
+            const auto *im = placement ? doc.image(placement->object.ii) : nullptr;
+            ok = im && im->w == 76 && im->h == 95 && doc.image(1)->w == 128;
+        }
         if (!ok)
             std::fprintf(stderr, "Stage editing UI failed at frame %d: %s\n", frame, app.error.c_str());
-        if (frame == 29 && ok)
-            std::fprintf(stderr, "Stage editing UI: locate, drag artwork, restack layers, delete, undo and save title passed.\n");
+        if (frame == 34 && ok)
+            std::fprintf(stderr, "Stage editing UI: locate, drag artwork, restack layers, delete, undo, save title and right-click resize passed.\n");
         return ok;
     }
 };

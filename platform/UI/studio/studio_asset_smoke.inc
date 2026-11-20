@@ -3,6 +3,7 @@ struct AssetToolsSmoke {
     std::shared_ptr<const AssetBank> before_block, before_palette, before_import, before_png;
     int brush = 0, image = -1, palette = 0;
     uint16_t color = 0;
+    bool cut_png_ok = false;
     void input(App &app, int frame) {
         if (!app.tab()) return;
         auto &t = *app.tab(); auto &io = ImGui::GetIO();
@@ -49,6 +50,42 @@ struct AssetToolsSmoke {
             else app.import_image(path);
         }
         if (frame == 30) t.document.undo();
+        if (frame == 32) {
+            app.page = 0;
+            t.document = Document::demo();
+            ManualSplitOptions cut;
+            cut.image = t.document.state().assets->data.images.front().idx;
+            cut.x_cuts = {44};
+            cut.y_cuts = {51};
+            cut.reuse_equivalent = false;
+            const auto plan = preview_manual_split(t.document, cut);
+            if (!t.document.apply_optimization(plan, app.error)) return;
+            const int cut_id = plan.changes.front().pieces.front().image;
+            const auto &state = t.document.state();
+            const auto found = std::find_if(state.objects.begin(), state.objects.end(),
+                [&](const Placement &placement) { return placement.object.ii == cut_id; });
+            if (found == state.objects.end()) return;
+            const auto placement = *found;
+            const auto &plane = state.planes[placement.plane];
+            if (!t.document.set_object(placement.id, placement.object.depth - plane.source.x1,
+                                        placement.object.sy - plane.source.y1, placement.object.fl, true, true)) return;
+            t.asset = 0;  // The active thumbnail is a different image with different dimensions.
+            t.selected = {placement.id};
+            app.export_current_artwork_png(t);
+            const auto path = fs::u8path(app.smoke_dir) / ("artwork_" + std::to_string(cut_id) + ".png");
+            int width = 0, height = 0, channels = 0;
+            auto *pixels = stbi_load(path.u8string().c_str(), &width, &height, &channels, 4);
+            const auto *piece = t.document.image(cut_id);
+            if (pixels && width == 44 && height == 51 && channels == 4) {
+                const auto &pal = state.assets->data.palettes[placement.object.fl];
+                const uint32_t expected = pal.argb[piece->pix.back()];
+                cut_png_ok = pixels[0] == uint8_t(expected >> 16) &&
+                             pixels[1] == uint8_t(expected >> 8) &&
+                             pixels[2] == uint8_t(expected) &&
+                             pixels[3] == (piece->pix.back() ? 255 : 0);
+            }
+            stbi_image_free(pixels);
+        }
     }
     bool check(App &app, int frame) {
         if (!app.tab()) return false;
@@ -68,6 +105,7 @@ struct AssetToolsSmoke {
         if (frame == 29) ok = t.document.state().assets->data.images.size() == before_png->data.images.size() + 1 &&
             t.document.state().assets->data.images.back().pix[1] == 0;
         if (frame == 31) ok = t.document.state().assets == before_png;
+        if (frame == 32) ok = cut_png_ok;
         if (!ok || !app.error.empty()) {
             if (t.block_draft.assets) std::fprintf(stderr, "brush %d pixels %d/%d painting %d history %zu mouse %.1f/%.1f target %.1f/%.1f\n",
                 brush, t.block_draft.assets->data.images[0].pix[0], t.block_draft.assets->data.images[0].pix[4],
@@ -76,6 +114,7 @@ struct AssetToolsSmoke {
             std::fprintf(stderr, "Asset tools UI failed at frame %d: %s\n", frame, app.error.c_str()); return false;
         }
         if (frame == 31) std::fprintf(stderr, "Asset tools UI: continuous painting, draft isolation, Apply, palette edits, PNG/IMG import and undo passed.\n");
+        if (frame == 32) std::fprintf(stderr, "Cut PNG: selected placement exported at 44 x 51 with its palette and flips.\n");
         return true;
     }
 };

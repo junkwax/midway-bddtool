@@ -55,6 +55,7 @@ target_sources(bdd_studio_document PRIVATE platform/Core/studio_recent_files.cpp
 target_sources(bdd_studio_document PRIVATE platform/Core/studio_palette_cycle.cpp)
 target_sources(bdd_studio_document PRIVATE platform/Core/studio_image_replace.cpp)
 target_sources(bdd_studio_document PRIVATE platform/Core/studio_asset_edit.cpp platform/Core/studio_validation.cpp platform/Core/studio_camera_checks.cpp platform/Core/studio_share.cpp platform/Core/studio_floor.cpp)
+target_sources(bdd_studio_document PRIVATE platform/Core/studio_resize.cpp)
 if(MSVC)
     target_compile_definitions(bdd_core PRIVATE _CRT_SECURE_NO_WARNINGS)
     target_compile_definitions(bdd_studio_document PRIVATE _CRT_SECURE_NO_WARNINGS)

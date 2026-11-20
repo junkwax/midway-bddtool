@@ -131,6 +131,12 @@ struct Tab {
     bool replace_requested = false;
     bool canvas_requested = false;
     int canvas_image_id = -1, canvas_edges[4] = {};
+    bool resize_requested = false, resize_keep_ratio = true;
+    ResizeTarget resize_target;
+    Rect resize_original;
+    int resize_width = 0, resize_height = 0;
+    uint64_t resize_revision = 0;
+    ObjectId canvas_context_placement = 0;
     State replace_draft;
     std::shared_ptr<const AssetBank> replace_original;
     uint64_t replace_revision = 0;
@@ -428,6 +434,7 @@ class App {
     float export_section_y = 0;
     Point check_locate_point, check_artwork_point, check_report_point, camera_scan_point, camera_jump_point;
     Point smoke_budget_toggle;
+    Point smoke_canvas_resize, smoke_apply_resize;
     double smoke_budget_ms = 0;
     size_t smoke_budget_outlines = 0;
     std::map<int, Point> smoke_layer_rows;
@@ -1011,7 +1018,9 @@ class App {
                 if (ImGui::MenuItem("Edit palette...", nullptr, false, available)) open_palette_editor(*t);
                 if (ImGui::MenuItem("Replace selected artwork...", nullptr, false, available)) open_replace_artwork(*t);
                 if (ImGui::MenuItem("Trim or pad selected canvas...", nullptr, false, available)) open_canvas_resize(*t);
-                if (ImGui::MenuItem("Export selected artwork as PNG...", nullptr, false, available)) export_asset_png(*t);
+                if (ImGui::MenuItem("Export selected artwork as PNG...", nullptr, false,
+                                    available && (page != 0 || t->selected.size() <= 1)))
+                    export_current_artwork_png(*t);
                 if (ImGui::MenuItem("Export selected artwork as indexed TGA...", nullptr, false, available)) export_asset_tga(*t);
                 if (ImGui::MenuItem("Export artwork sheet...", nullptr, false, available)) request_sprite_sheet(*t);
                 ImGui::EndMenu();
@@ -1158,6 +1167,8 @@ class App {
             ImGui::EndDragDropSource();
         }
         if (ImGui::BeginPopupContextItem()) {
+            if (ImGui::MenuItem("Resize...", nullptr, false, !locked))
+                open_resize(t, {ResizeKind::Placement, p.id});
             if (ImGui::MenuItem("Locate on canvas"))
                 focus_placement(t, p);
             ImGui::EndPopup();
@@ -1246,6 +1257,8 @@ class App {
                 ImGui::EndDragDropTarget();
             }
             if (ImGui::BeginPopupContextItem()) {
+                if (ImGui::MenuItem("Resize...", nullptr, false, !p.locked))
+                    open_resize(t, {ResizeKind::Layer, (ObjectId)i});
                 if (ImGui::MenuItem(p.hidden ? "Show" : "Hide"))
                     t.document.set_plane_flags(i, !p.hidden, p.locked);
                 if (ImGui::MenuItem(p.locked ? "Unlock" : "Lock"))
@@ -1305,6 +1318,8 @@ class App {
                       ImVec2(pos.x + im->w * scale, pos.y + im->h * scale), (p.object.wx & 16) != 0,
                       (p.object.wx & 32) != 0);
                 ImGui::TextDisabled("%d x %d pixels", im->w, im->h);
+                if (t.selected.size() == 1 && ImGui::Button("Export placement PNG...", ImVec2(-1, 0)))
+                    export_asset_png(t, &p);
                 if (ImGui::Button("Edit block...")) { t.asset = (int)slot; open_block_editor(t); }
                 ImGui::SameLine();
                 if (ImGui::Button("Palette...")) {
@@ -1606,6 +1621,10 @@ class App {
                                    ImGuiButtonFlags_MouseButtonRight);
         bool hovered = ImGui::IsItemHovered();
         Point world = t.view.to_world(point(io.MousePos), point(origin));
+        if (hovered && !dragging && !panning && !marquee && ImGui::IsMouseReleased(ImGuiMouseButton_Right)) {
+            t.canvas_context_placement = t.document.pick(world, cam, t.source, t.solo);
+            if (t.canvas_context_placement) ImGui::OpenPopup("canvas-placement-tools");
+        }
         if (hovered && io.MouseWheel != 0 && !dragging && !marquee && !panning) {
             t.view.zoom_at(t.view.zoom * std::pow(1.15, io.MouseWheel), point(io.MousePos),
                            point(origin));
@@ -1667,6 +1686,14 @@ class App {
                     drop_group(t, (size_t)group.slot, world, cam);
             }
             ImGui::EndDragDropTarget();
+        }
+        if (ImGui::BeginPopup("canvas-placement-tools")) {
+            const bool resize = ImGui::MenuItem("Resize...", nullptr, false,
+                                                t.document.object(t.canvas_context_placement) != nullptr);
+            if (!smoke_dir.empty()) smoke_canvas_resize = item_center();
+            if (resize)
+                open_resize(t, {ResizeKind::Placement, t.canvas_context_placement});
+            ImGui::EndPopup();
         }
         if (hovered && !panning && !t.hand_tool && !ImGui::IsKeyDown(ImGuiKey_Space) && ImGui::IsMouseClicked(0) &&
             !ImGui::GetDragDropPayload()) {
@@ -2047,6 +2074,7 @@ class App {
                 }
                 if (ImGui::BeginPopupContextItem("asset-tools")) {
                     t.asset = (int)i;
+                    if (ImGui::MenuItem("Resize...")) open_resize(t, {ResizeKind::Asset, (ObjectId)im.idx});
                     if (ImGui::MenuItem("Edit block pixels...")) open_block_editor(t);
                     if (ImGui::MenuItem("Edit palette...")) open_palette_editor(t);
                     if (ImGui::MenuItem("Replace artwork...")) open_replace_artwork(t);
@@ -2719,7 +2747,19 @@ class App {
         if (ImGui::Button("Apply verified proposal")) {
             if (t.document.apply_optimization(plan, error)) {
                 t.selected.clear();
-                t.asset = 0;
+                auto focused = std::find_if(plan.changes.begin(), plan.changes.end(), [&](const auto &change) {
+                    return change.source_image == plan.options.source_image && !change.pieces.empty();
+                });
+                if (focused != plan.changes.end()) {
+                    size_t slot = 0;
+                    if (t.document.image(focused->pieces.front().image, &slot)) {
+                        t.asset = (int)slot;
+                        t.asset_anchor = focused->pieces.front().image;
+                        t.selected_assets = {t.asset_anchor};
+                    }
+                } else {
+                    t.asset = 0;
+                }
                 toast("Optimization applied. Undo restores all artwork, palettes and placements.");
             }
         }
@@ -5899,7 +5939,7 @@ int run(int argc, char **argv) {
                 }
             }
             if (test_stage_editing || test_asset_tray || test_budget_overlay) {
-                if (frames >= 30) app.running = false;
+                if (frames >= (test_stage_editing ? 35 : 30)) app.running = false;
                 continue;
             }
             if (frames == 4 && !test_asset_tools && !test_batch_import && !test_checks && !test_camera_checks && !test_help_share && !test_export_checks && !test_floors && !test_layout && !test_background && !test_palettes) {

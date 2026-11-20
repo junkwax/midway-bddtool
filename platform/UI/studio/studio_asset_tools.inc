@@ -34,19 +34,61 @@ void open_block_editor(Tab &t) {
     t.block_undo.clear(); t.block_redo.clear(); t.block_painting = false;
     t.block_requested = true;
 }
-void export_asset_png(Tab &t) {
+void export_asset_png(Tab &t, const Placement *placement = nullptr) {
     const auto bank = t.document.state().assets;
-    if (t.asset < 0 || t.asset >= (int)bank->data.images.size()) return;
-    int pi = asset_palette(t, t.asset);
-    if (pi < 0 || pi >= (int)bank->data.palettes.size()) return;
+    const BddCoreImage *im = placement ? t.document.image(placement->object.ii) :
+        t.asset >= 0 && t.asset < (int)bank->data.images.size() ? &bank->data.images[t.asset] : nullptr;
+    const int palette = placement ? placement->object.fl : im ? asset_palette(t, t.asset) : -1;
+    if (!im || im->w <= 0 || im->h <= 0 || im->pix.size() != (size_t)im->w * im->h ||
+        palette < 0 || palette >= (int)bank->data.palettes.size()) {
+        error = "The selected artwork or palette is unavailable.";
+        return;
+    }
+
     char path[1024] = {};
-    std::snprintf(path, sizeof path, "artwork_%d.png", bank->data.images[t.asset].idx);
-    if (!file_dialog_save_ext("Export artwork as PNG", "PNG image\0*.png\0", "png", path, sizeof path)) return;
-    const auto &im = bank->data.images[t.asset]; const auto &pal = bank->data.palettes[pi];
-    std::vector<uint8_t> rgba((size_t)im.w * im.h * 4);
-    if (!bdd_core_indexed_to_rgba(im.pix.data(), im.w, im.h, pal.argb, pal.count, rgba.data(), rgba.size()) ||
-        !stbi_write_png(path, im.w, im.h, 4, rgba.data(), im.w * 4)) error = "Could not export artwork.";
-    else toast("Exported artwork as PNG");
+    const auto filename = "artwork_" + std::to_string(im->idx) + ".png";
+    if (!smoke_dir.empty()) {
+        const auto destination = (fs::u8path(smoke_dir) / filename).u8string();
+        std::snprintf(path, sizeof path, "%s", destination.c_str());
+    } else {
+        std::snprintf(path, sizeof path, "%s", filename.c_str());
+        if (!file_dialog_save_ext("Export artwork as PNG", "PNG image\0*.png\0", "png", path, sizeof path)) return;
+    }
+
+    const auto &pal = bank->data.palettes[palette];
+    const size_t row = (size_t)im->w * 4;
+    std::vector<uint8_t> rgba(row * im->h);
+    if (!bdd_core_indexed_to_rgba(im->pix.data(), im->w, im->h, pal.argb, pal.count, rgba.data(), rgba.size())) {
+        error = "Could not convert the selected artwork to PNG pixels.";
+        return;
+    }
+    if (placement && (placement->object.wx & 0x10)) {
+        for (int y = 0; y < im->h; ++y)
+            for (int x = 0; x < im->w / 2; ++x) {
+                auto left = rgba.begin() + y * row + x * 4;
+                std::swap_ranges(left, left + 4, rgba.begin() + y * row + (im->w - 1 - x) * 4);
+            }
+    }
+    if (placement && (placement->object.wx & 0x20)) {
+        for (int y = 0; y < im->h / 2; ++y) {
+            auto top = rgba.begin() + y * row;
+            std::swap_ranges(top, top + row, rgba.begin() + (im->h - 1 - y) * row);
+        }
+    }
+    if (stbi_write_png(path, im->w, im->h, 4, rgba.data(), (int)row))
+        toast("Exported PNG (" + std::to_string(im->w) + " x " + std::to_string(im->h) + " px)");
+    else
+        error = "Could not write the artwork PNG.";
+}
+
+void export_current_artwork_png(Tab &t) {
+    if (page == 0 && !t.selected.empty()) {
+        if (t.selected.size() == 1)
+            if (const auto *placement = t.document.object(t.selected.front()))
+                export_asset_png(t, placement);
+        return;
+    }
+    export_asset_png(t);
 }
 void export_asset_tga(Tab &t) {
     const auto bank = t.document.state().assets;
@@ -188,6 +230,63 @@ void replace_artwork_dialog(Tab &t) {
     ImGui::EndPopup();
 }
 
+void open_resize(Tab &t, ResizeTarget target) {
+    cancel_gesture();
+    error.clear();
+    const auto bounds = t.document.resize_bounds(target);
+    if (bounds.w <= 0 || bounds.h <= 0) {
+        toast("There is no artwork to resize.");
+        return;
+    }
+    t.resize_target = target;
+    t.resize_original = bounds;
+    t.resize_width = (int)std::min(bounds.w, 100000.0);
+    t.resize_height = (int)std::min(bounds.h, 100000.0);
+    t.resize_revision = t.document.state().revision;
+    t.resize_keep_ratio = true;
+    t.resize_requested = true;
+}
+
+void resize_dialog(Tab &t) {
+    if (t.resize_requested) { ImGui::OpenPopup("Resize artwork"); t.resize_requested = false; }
+    asset_modal_size(460, 285);
+    if (!ImGui::BeginPopupModal("Resize artwork", nullptr, ImGuiWindowFlags_NoResize)) return;
+    const auto &bounds = t.resize_original;
+    const auto kind = t.resize_target.kind;
+    const char *subject = kind == ResizeKind::Asset ? "Asset" : kind == ResizeKind::Placement ? "Placement" :
+                          kind == ResizeKind::Layer ? "Layer artwork" : "Saved group";
+    ImGui::Text("%s  |  Current size %.0f x %.0f px", subject, bounds.w, bounds.h);
+    ImGui::SetNextItemWidth(125);
+    const bool edit_width = ImGui::InputInt("Width (px)", &t.resize_width, 1, 8);
+    ImGui::SetNextItemWidth(125);
+    const bool edit_height = ImGui::InputInt("Height (px)", &t.resize_height, 1, 8);
+    ImGui::Checkbox("Keep aspect ratio", &t.resize_keep_ratio);
+    if (t.resize_keep_ratio) {
+        auto proportional = [](double size) { return (int)std::clamp(std::round(size), 1.0, 100000.0); };
+        if (edit_width && t.resize_width > 0) t.resize_height = proportional(t.resize_width * bounds.h / bounds.w);
+        if (edit_height && t.resize_height > 0) t.resize_width = proportional(t.resize_height * bounds.w / bounds.h);
+    }
+    ImGui::TextWrapped("Nearest-neighbor scaling preserves palette indices.");
+    ImGui::TextWrapped("%s", kind == ResizeKind::Asset ? "This updates every use of the asset." :
+                       "Only this target uses the resized artwork. Existing artwork and its other uses keep their size.");
+    const bool current = t.resize_revision == t.document.state().revision;
+    if (!current) ImGui::TextWrapped("The document changed. Reopen Resize for the current artwork.");
+    ImGui::BeginDisabled(!current || t.resize_width < 1 || t.resize_height < 1 ||
+                         (t.resize_width == bounds.w && t.resize_height == bounds.h));
+    const bool apply_resize = ImGui::Button("Apply resize", {120, 0});
+    if (!smoke_dir.empty()) smoke_apply_resize = item_center();
+    if (apply_resize && t.document.resize_artwork(t.resize_target, t.resize_width, t.resize_height, error)) {
+        toast(std::string("Resized ") + subject + " to " + std::to_string(t.resize_width) + " x " +
+              std::to_string(t.resize_height) + " px");
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel", {100, 0})) ImGui::CloseCurrentPopup();
+    if (!error.empty()) ImGui::TextWrapped("%s", error.c_str());
+    ImGui::EndPopup();
+}
+
 void open_canvas_resize(Tab &t) {
     cancel_gesture(); error.clear();
     const auto bank = t.document.state().assets;
@@ -275,6 +374,7 @@ void asset_modal_size(float w, float h) {
     ImGui::SetNextWindowPos({size.x * .5f, size.y * .5f}, ImGuiCond_Always, {.5f, .5f});
 }
 void asset_dialogs(Tab &t) {
+    resize_dialog(t);
     batch_import_dialog(t);
     replace_artwork_dialog(t);
     canvas_resize_dialog(t);

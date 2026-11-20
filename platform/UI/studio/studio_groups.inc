@@ -82,6 +82,7 @@ void groups_strip(Tab &t, bool full) {
             ImGui::EndDragDropSource();
         }
         if (ImGui::BeginPopupContextItem("group-tools")) {
+            if (ImGui::MenuItem("Resize...")) open_resize(t, {ResizeKind::Group, i});
             if (ImGui::MenuItem("Delete group")) remove = (int)i;
             ImGui::EndPopup();
         }

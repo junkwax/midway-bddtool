@@ -74,6 +74,51 @@ void same_scene(const Document &a, const Document &b) {
                     x[i].palette == y[i].palette && x[i].hflip == y[i].hflip,
                 "Scene changed after reopen");
 }
+void resize_tests(const std::filesystem::path &root) {
+    auto doc = Document::demo();
+    std::string error;
+    const auto original = *doc.image(1);
+    const auto first = doc.state().objects[0].id, second = doc.state().objects[1].id;
+    require(doc.add_group({first, second}, "Two blocks", error), error);
+    const ResizeTarget asset{ResizeKind::Asset, 1}, placement{ResizeKind::Placement, first},
+                       layer{ResizeKind::Layer, 0}, group{ResizeKind::Group, 0};
+    const auto before = doc.state().assets;
+    require(doc.resize_artwork(asset, 64, 80, error), error);
+    require(doc.image(1)->w == 64 && doc.image(1)->h == 80 &&
+            doc.image(1)->pix[0] == original.pix[original.w + 1] &&
+            doc.state().groups[0].width == 192 && doc.state().groups[0].height == 80,
+            "Asset resize changed palette indices or left shared group bounds stale");
+    require(doc.undo() && doc.state().assets == before, "Asset resize undo failed");
+    require(doc.resize_artwork(placement, 44, 51, error), error);
+    const auto *first_copy = doc.image(doc.object(first)->object.ii);
+    require(first_copy->w == 44 && first_copy->h == 51 && doc.object(second)->object.ii == 1 &&
+            doc.image(1)->w == 128 && doc.state().groups[0].items[0].image == 1,
+            "Placement resize leaked to a shared image or saved group");
+    require(doc.undo() && doc.state().assets == before, "Placement resize undo failed");
+    require(doc.resize_artwork(layer, 448, 80, error), error);
+    auto bounds = doc.resize_bounds(layer);
+    require(bounds.w == 448 && bounds.h == 80 && doc.object(second)->object.depth == 64 &&
+            doc.object(second)->object.ii == doc.object(first)->object.ii &&
+            doc.state().assets->data.images.size() == before->data.images.size() + 1 &&
+            doc.state().groups[0].items[0].image == 1,
+            "Layer resize lost spacing or failed to share equivalent scaled copies");
+    require(doc.undo() && doc.state().assets == before, "Layer resize undo failed");
+    require(doc.resize_artwork(group, 128, 80, error), error);
+    const auto &saved = doc.state().groups[0];
+    require(saved.width == 128 && saved.height == 80 && saved.items[1].x == 64 &&
+            doc.object(second)->object.ii == 1 && saved.items[0].image == saved.items[1].image &&
+            doc.image(saved.items[0].image)->w == 64,
+            "Group resize affected existing placements or lost scaled spacing");
+    const auto file = (root / "Resized.BDB").u8string();
+    require(doc.save(file, error), error);
+    Document reopened;
+    require(reopened.load(file, error) && reopened.state().groups[0].width == 128 &&
+            reopened.resize_bounds(group).h == 80, "Resized group failed to round trip");
+    require(doc.set_plane_flags(0, false, true), "Could not lock resize fixture layer");
+    const auto revision = doc.state().revision;
+    require(!doc.resize_artwork(layer, 448, 80, error) && doc.state().revision == revision,
+            "A locked resize changed the document");
+}
 int main(int argc, char **argv) {
     try {
         namespace fs = std::filesystem;
@@ -81,6 +126,7 @@ int main(int argc, char **argv) {
         fs::path root = argv[1];
         fs::create_directories(root);
         validation_tests();
+        resize_tests(root);
         {
             auto bg = Document::demo(); std::string error;
             auto assets = bg.state().assets;

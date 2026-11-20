@@ -16,6 +16,11 @@ struct VisibilityPlan;
 struct Mk3Layout;
 
 using ObjectId = uint64_t;
+enum class ResizeKind { Asset, Placement, Layer, Group };
+struct ResizeTarget {
+    ResizeKind kind = ResizeKind::Asset;
+    ObjectId id = 0; // Image or placement ID, or layer/group index.
+};
 struct Point {
     double x = 0, y = 0;
 };
@@ -187,6 +192,8 @@ class Document {
     // Signed edge changes: positive pads transparency, negative trims it.
     bool resize_image_canvas(int image_id, int left, int top, int right, int bottom,
                              std::string &error);
+    Rect resize_bounds(ResizeTarget target) const;
+    bool resize_artwork(ResizeTarget target, int width, int height, std::string &error);
     bool apply_optimization(const OptimizationPlan &plan, std::string &error);
     bool apply_palette_consolidation(const PaletteConsolidation &plan,
                                      bool runtime_slots_reviewed, std::string &error);
