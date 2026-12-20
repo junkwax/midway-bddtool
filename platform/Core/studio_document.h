@@ -116,6 +116,7 @@ struct Issue {
     int image_slot = -1, palette = -1, plane = -1;
     bool has_camera = false;
     Point camera;
+    bool repair_canvas = false;
 };
 std::vector<SceneItem> scene_items(const State &state, Point camera = {}, bool source = false,
                                  int solo = -1);
@@ -140,6 +141,7 @@ class Document {
     ObjectId pick(Point p, Point camera = {}, bool source = false, int solo = -1) const;
     Rect bounds(bool source = false) const;
     std::vector<Issue> validate() const;
+    int repair_canvases(int slot, std::string &report); // -1 for all flagged images
 
     void begin(const std::string &label);
     bool preview_move(const std::vector<ObjectId> &ids, int dx, int dy);
@@ -163,13 +165,14 @@ class Document {
     // Places every copy in one undoable edit and returns the new placements.
     std::vector<ObjectId> place_group(size_t index, const GroupPlacement &options, std::string &error);
     bool erase(const std::vector<ObjectId> &ids);
+    bool erase_assets(const std::vector<int> &image_ids, bool remove_placements, std::string &error);
     ObjectId place(int image_id, int palette, int plane, Point stage_position);
     bool set_plane(int index, const std::string &name, int x, int y, double scroll);
     bool set_plane_flags(int index, bool hidden, bool locked);
     bool reorder_plane(int index, int direction);
     int plane_stack_position(int index) const;
     bool set_plane_stack_position(int index, int position);
-    int add_plane();
+    int add_plane(int duplicate_from = -1);
     bool set_start(int x, int y, int ground);
     bool set_backdrop(int rgb555);
     bool apply_mk3_layout(const Mk3Layout &layout, std::string &error);
@@ -219,6 +222,7 @@ class Document {
     std::string path_, notice_, label_;
     bool active_ = false, changed_ = false, has_layout_ = false;
     bool editable(const Placement &p) const;
+    bool include_in_plane(const Placement &p, const BddCoreImage &im);
     void touch();
     BddCoreStage export_stage(std::vector<Plane> &planes) const;
 };

@@ -29,7 +29,8 @@ struct StageEditingSmoke {
             io.AddMouseButtonEvent(0, false);
         if (frame == 6 || frame == 7)
             move(app.smoke_layer_rows[1]);
-        if (frame == 9)
+        // The outside section disappears after the drop. Let the tree reflow.
+        if (frame == 10)
             move(app.smoke_layer_rows[1]);
         if (frame == 11 || frame == 12)
             move(app.smoke_layer_rows[2]);
@@ -78,6 +79,7 @@ struct StageEditingSmoke {
             ok = p.plane == 1 && p.object.depth + layer.x - layer.source.x1 == original.x &&
                  p.object.sy + layer.y - layer.source.y1 == original.y;
         }
+        if (frame == 9) ok = !app.smoke_outside_rows.count(outside);
         if (frame == 13)
             ok = doc.plane_stack_position(1) == 2 && doc.plane_stack_position(2) == 1;
         if (frame == 18)

@@ -130,8 +130,12 @@ struct Tab {
     Viewport view;
     std::vector<ObjectId> selected;
     int plane = 0, solo = -1, asset = 0;
+    bool focus_layer_name = false;
     std::set<int> selected_assets;
     int asset_anchor = -1;
+    std::vector<int> delete_assets;
+    bool request_asset_delete = false;
+    ObjectId remove_placement = 0;
     std::unique_ptr<AnimationLibrary> import_library;
     std::vector<uint8_t> import_selected;
     ImGuiTextFilter import_filter;
@@ -404,7 +408,7 @@ class App {
     uint64_t next_tab = 1;
     bool running = true, grid = false, snap = true, tray = true, quit_pending = false;
     float tray_height = 0, tray_drag_start = 0;
-    Point smoke_tray_grip, smoke_sheet_button, smoke_sheet_export;
+    Point smoke_delete_assets, smoke_tray_grip, smoke_sheet_button, smoke_sheet_export;
     std::map<int, Point> smoke_asset_tiles;
     int close_pending = -1;
     bool show_recovery = false;
@@ -440,7 +444,7 @@ class App {
     bool share_submission_enabled = false;
     Point export_check_point, export_review_point;
     float export_section_y = 0;
-    Point check_locate_point, check_artwork_point, check_report_point, camera_scan_point, camera_jump_point;
+    Point check_fix_point, check_locate_point, check_artwork_point, check_report_point, camera_scan_point, camera_jump_point;
     Point smoke_budget_toggle;
     Point smoke_stage_checks;
     size_t smoke_hud_findings = 0;
@@ -737,8 +741,11 @@ class App {
         if (t.selected.empty())
             return;
         cancel_gesture();
-        if (t.document.erase(t.selected))
-            t.selected.clear();
+        if (t.document.erase(t.selected)) {
+            clean_selection();
+            toast(t.selected.empty() ? "Removed placements. Artwork remains in Assets."
+                                     : "Removed unlocked placements. Locked placements remain.");
+        } else toast("Unlock the selected placements and layers first.");
     }
     void shortcuts() {
         auto &io = ImGui::GetIO();
@@ -757,9 +764,10 @@ class App {
         auto *t = tab();
         if (!t)
             return;
-        if (page == 0 && !io.KeyCtrl && !io.KeyAlt && !io.KeyShift &&
+        if ((page == 0 || page == 1) && !io.KeyCtrl && !io.KeyAlt && !io.KeyShift &&
             !ImGui::GetDragDropPayload() && ImGui::IsKeyPressed(ImGuiKey_Delete, false)) {
-            delete_selection(*t);
+            if (page == 0) delete_selection(*t);
+            else request_asset_removal(*t);
             return;
         }
         if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_S))
@@ -1050,7 +1058,10 @@ class App {
                 }
                 if (ImGui::MenuItem("Duplicate", "Ctrl+D", false, t && !t->selected.empty()))
                     t->selected = t->document.duplicate(t->selected);
-                if (ImGui::MenuItem("Delete", "Delete", false, t && !t->selected.empty()))
+                if (page == 1) {
+                    if (ImGui::MenuItem("Delete selected assets...", "Delete", false, t && !t->selected_assets.empty()))
+                        request_asset_removal(*t);
+                } else if (ImGui::MenuItem("Remove placements", "Delete", false, page == 0 && t && !t->selected.empty()))
                     delete_selection(*t);
                 ImGui::EndMenu();
             }
@@ -1191,7 +1202,44 @@ class App {
         t.move_layer = false;
         t.focus_object = p.id;
     }
-    void placement_row(Tab &t, const Placement &p, bool locate_on_click) {
+    struct LayerDrop {
+        int target = -1, moved_layer = -1, asset = -1;
+        ObjectId moved_object = 0;
+    };
+    void layer_target(Tab &t, int plane, LayerDrop &drop, bool header = false) {
+        if (!ImGui::BeginDragDropTarget()) return;
+        if (const auto *payload = ImGui::AcceptDragDropPayload("STUDIO_PLACEMENT")) {
+            drop.moved_object = *static_cast<const ObjectId *>(payload->Data);
+            drop.target = plane;
+        }
+        if (const auto *payload = ImGui::AcceptDragDropPayload("STUDIO_ASSET")) {
+            const auto &art = *static_cast<const AssetPayload *>(payload->Data);
+            if (art.tab == t.id) {
+                drop.asset = art.slot;
+                drop.target = plane;
+            } else toast("Import artwork into this stage first.");
+        }
+        if (header) {
+            if (const auto *payload = ImGui::AcceptDragDropPayload("STUDIO_LAYER")) {
+                drop.moved_layer = *static_cast<const int *>(payload->Data);
+                drop.target = plane;
+            }
+        }
+        ImGui::EndDragDropTarget();
+    }
+    void duplicate_layer(Tab &t, int index) {
+        int copy = t.document.add_plane(index);
+        if (copy < 0) {
+            toast("Cannot duplicate layer. Check locks, custom layout and module/object limits.");
+            return;
+        }
+        t.plane = copy;
+        t.selected.clear();
+        if (t.solo >= 0) t.solo = copy;
+        t.move_layer = true;
+        toast("Created " + t.document.state().planes[copy].name + ". Review its game-plane binding.");
+    }
+    void placement_row(Tab &t, const Placement &p, bool locate_on_click, LayerDrop &drop) {
         size_t slot = 0;
         auto *im = t.document.image(p.object.ii, &slot);
         std::string label = im ? image_name(t, (int)slot) : "Missing image";
@@ -1224,11 +1272,14 @@ class App {
             ImGui::Text("%zu placement%s", t.selected.size(), t.selected.size() == 1 ? "" : "s");
             ImGui::EndDragDropSource();
         }
+        if (!locate_on_click) layer_target(t, p.plane, drop);
         if (ImGui::BeginPopupContextItem()) {
             if (ImGui::MenuItem("Resize...", nullptr, false, !locked))
                 open_resize(t, {ResizeKind::Placement, p.id});
             if (ImGui::MenuItem("Locate on canvas"))
                 focus_placement(t, p);
+            if (ImGui::MenuItem("Remove placement", nullptr, false, !locked))
+                t.remove_placement = p.id;
             ImGui::EndPopup();
         }
         ImGui::PopID();
@@ -1256,6 +1307,8 @@ class App {
         std::map<int, const BddCoreImage *> images;
         for (const auto &image : state.assets->data.images)
             images.emplace(image.idx, &image);
+        LayerDrop drop;
+        int duplicate = -1;
         std::vector<const Placement *> outside;
         for (const auto &placement : state.objects) {
             if (placement.plane < 0 || placement.plane >= (int)state.planes.size()) {
@@ -1270,7 +1323,7 @@ class App {
         if (!outside.empty() && ImGui::TreeNodeEx("outside", ImGuiTreeNodeFlags_DefaultOpen,
                                                   "Outside module bounds (%zu)", outside.size())) {
             for (const auto *placement : outside)
-                placement_row(t, *placement, true);
+                placement_row(t, *placement, true, drop);
             ImGui::TreePop();
         }
         std::vector<int> order;
@@ -1279,8 +1332,7 @@ class App {
         std::sort(order.begin(), order.end(), [&](int a, int b) {
             return std::tie(state.planes[a].rank, a) > std::tie(state.planes[b].rank, b);
         });
-        int target = -1, moved_layer = -1;
-        ObjectId moved_object = 0;
+
         for (int i : order) {
             auto p = t.document.state().planes[i];
             ImGui::PushID(i);
@@ -1302,19 +1354,15 @@ class App {
                 ImGui::TextUnformatted(p.name.c_str());
                 ImGui::EndDragDropSource();
             }
-            if (ImGui::BeginDragDropTarget()) {
-                if (!p.locked)
-                    if (const auto *payload = ImGui::AcceptDragDropPayload("STUDIO_PLACEMENT")) {
-                        moved_object = *static_cast<const ObjectId *>(payload->Data);
-                        target = i;
-                    }
-                if (const auto *payload = ImGui::AcceptDragDropPayload("STUDIO_LAYER")) {
-                    moved_layer = *static_cast<const int *>(payload->Data);
-                    target = i;
-                }
-                ImGui::EndDragDropTarget();
-            }
+            layer_target(t, i, drop, true);
             if (ImGui::BeginPopupContextItem()) {
+                if (ImGui::MenuItem("Rename layer...", nullptr, false, !p.locked)) {
+                    t.plane = i;
+                    t.selected.clear();
+                    t.focus_layer_name = true;
+                }
+                if (ImGui::MenuItem("Duplicate layer", nullptr, false, !p.locked))
+                    duplicate = i;
                 if (ImGui::MenuItem("Resize...", nullptr, false, !p.locked))
                     open_resize(t, {ResizeKind::Layer, (ObjectId)i});
                 if (ImGui::MenuItem(p.hidden ? "Show" : "Hide"))
@@ -1337,16 +1385,35 @@ class App {
                 int count = 0;
                 for (const auto &object : t.document.state().objects)
                     if (object.plane == i) {
-                        placement_row(t, object, false);
+                        placement_row(t, object, false, drop);
                         count++;
                     }
-                if (!count)
-                    ImGui::TextDisabled("Drop artwork on the layer name");
+                if (!count) {
+                    ImGui::TextDisabled("Drop artwork here");
+                    layer_target(t, i, drop);
+                }
                 ImGui::TreePop();
             }
             ImGui::PopID();
         }
-        if (moved_object && has(t.selected, moved_object) && t.document.assign_plane(t.selected, target)) {
+        if (duplicate >= 0) duplicate_layer(t, duplicate);
+        const auto &[target, moved_layer, asset, moved_object] = drop;
+        if (target < 0) return;
+        if (state.planes[target].locked) { toast("Unlock the destination layer first."); return; }
+        if (asset >= 0 && asset < (int)state.assets->data.images.size()) {
+            const auto &layer = state.planes[target];
+            ObjectId id = t.document.place(state.assets->data.images[asset].idx, asset_palette(t, asset),
+                                            target, {(double)layer.x, (double)layer.y});
+            if (!id) { toast("Check the artwork palette and object limit."); return; }
+            t.selected = {id};
+            t.plane = target;
+            if (t.solo >= 0) t.solo = target;
+        } else if (moved_object) {
+            if (!has(t.selected, moved_object)) t.selected = {moved_object};
+            if (!t.document.assign_plane(t.selected, target)) {
+                toast("No move. Check existing membership, locks, artwork and fixed module bounds.");
+                return;
+            }
             t.plane = target;
             if (t.solo >= 0) t.solo = target;
             toast("Moved artwork to " + state.planes[target].name);
@@ -1479,7 +1546,7 @@ class App {
                 open_save_group(t);
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("Save this arrangement so it can be dragged from Assets as mirrored or repeated copies.");
-            if (ImGui::Button("Delete artwork", ImVec2(-1, 0)))
+            if (ImGui::Button("Remove placements", ImVec2(-1, 0)))
                 delete_selection(t);
             ImGui::EndDisabled();
             ImGui::Spacing();
@@ -1488,11 +1555,17 @@ class App {
             auto p = s.planes[t.plane];
             char name[64];
             std::snprintf(name, sizeof name, "%s", p.name.c_str());
-            ImGui::TextDisabled("LAYER");
+            ImGui::TextDisabled("Layer name (Enter to apply)");
             ImGui::BeginDisabled(p.locked);
+            if (t.focus_layer_name) {
+                ImGui::SetKeyboardFocusHere();
+                t.focus_layer_name = false;
+            }
             ImGui::SetNextItemWidth(-1);
             bool changed =
-                ImGui::InputText("##name", name, sizeof name, ImGuiInputTextFlags_EnterReturnsTrue);
+                ImGui::InputText("##name", name, sizeof name,
+                                 ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll);
+            if (ImGui::Button("Duplicate layer", ImVec2(-1, 0))) duplicate_layer(t, t.plane);
             int xy[] = {p.x, p.y};
             ImGui::SetNextItemWidth(-1);
             changed |= ImGui::InputInt2("##layerpos", xy, ImGuiInputTextFlags_EnterReturnsTrue);
@@ -1731,7 +1804,7 @@ class App {
                     if (id)
                         t.selected = {id};
                     else
-                        toast("Unlock the selected layer to place artwork.");
+                        toast("Check layer locks, module bounds, palette and object limit.");
                 }
             }
             if (const auto *payload = ImGui::AcceptDragDropPayload("STUDIO_GROUP")) {
@@ -1751,6 +1824,8 @@ class App {
             if (!smoke_dir.empty()) smoke_canvas_resize = item_center();
             if (resize)
                 open_resize(t, {ResizeKind::Placement, t.canvas_context_placement});
+            if (ImGui::MenuItem("Remove placement"))
+                t.remove_placement = t.canvas_context_placement;
             ImGui::EndPopup();
         }
         if (hovered && !panning && !t.hand_tool && !ImGui::IsKeyDown(ImGuiKey_Space) && ImGui::IsMouseClicked(0) &&
@@ -2026,6 +2101,58 @@ class App {
             draw_camera_budget(t, cam, origin, world, hovered && !dragging && !panning && !marquee);
         draw->PopClipRect();
     }
+    void request_asset_removal(Tab &t, int clicked = -1) {
+        if (clicked >= 0 && !t.selected_assets.count(clicked))
+            t.delete_assets = {clicked};
+        else
+            t.delete_assets.assign(t.selected_assets.begin(), t.selected_assets.end());
+        t.request_asset_delete = !t.delete_assets.empty();
+    }
+    void removal_dialog(Tab &t) {
+        // Defer until the tree, inspector and canvas have finished using the placement list.
+        if (t.remove_placement) {
+            t.selected = {t.remove_placement};
+            t.remove_placement = 0;
+            delete_selection(t);
+        }
+        if (t.request_asset_delete) {
+            ImGui::OpenPopup("Delete assets?");
+            t.request_asset_delete = false;
+        }
+        if (!ImGui::BeginPopupModal("Delete assets?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+        const auto &objects = t.document.state().objects;
+        size_t uses = std::count_if(objects.begin(), objects.end(), [&](const Placement &p) {
+            return std::binary_search(t.delete_assets.begin(), t.delete_assets.end(), p.object.ii);
+        });
+        ImGui::Text("Delete %zu assets and %zu placements from this document?", t.delete_assets.size(), uses);
+        ImGui::BeginChild("affected-art", ImVec2(415, 110), ImGuiChildFlags_Border);
+        for (int id : t.delete_assets) {
+            size_t slot = 0;
+            if (t.document.image(id, &slot))
+                ImGui::Text("#%d  %s", id, image_name(t, (int)slot).c_str());
+        }
+        ImGui::EndChild();
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 415);
+        ImGui::TextWrapped("Includes hidden placements. External game or animation references may break. "
+                           "Source files used for import stay untouched. Undo restores this edit.");
+        ImGui::PopTextWrapPos();
+        if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+        ImGui::SetItemDefaultFocus();
+        ImGui::SameLine();
+        if (ImGui::Button(uses ? "Delete assets and placements" : "Delete assets")) {
+            std::string why;
+            if (t.document.erase_assets(t.delete_assets, uses != 0, why)) {
+                t.selected_assets.clear();
+                t.asset_anchor = -1;
+                t.asset = 0;
+                clean_selection();
+                toast("Deleted assets. Ctrl+Z restores them and their placements.");
+            } else error = why;
+            ImGui::CloseCurrentPopup();
+        }
+        if (!smoke_dir.empty()) smoke_delete_assets = item_center();
+        ImGui::EndPopup();
+    }
     void assets(Tab &t, bool full) {
         const auto bank = t.document.state().assets;
         const auto &images = bank->data.images;
@@ -2057,6 +2184,10 @@ class App {
         if (ImGui::Button("Export sheet...")) request_sprite_sheet(t);
         if (!smoke_dir.empty()) smoke_sheet_button = item_center();
         ImGui::EndDisabled();
+        if (!t.selected_assets.empty()) {
+            ImGui::SameLine();
+            if (ImGui::Button("Delete assets...")) request_asset_removal(t);
+        }
         ImGui::SameLine();
         if (t.selected_assets.empty())
             ImGui::TextDisabled("Ctrl-click or Shift-click to select");
@@ -2141,6 +2272,9 @@ class App {
                     if (ImGui::MenuItem("Export indexed TGA...")) export_asset_tga(t);
                     if (ImGui::MenuItem("Find lossless subframes..."))
                         open_subframe_workshop(t, bank->data.images[i].idx);
+                    ImGui::Separator();
+                    if (ImGui::MenuItem(marked && t.selected_assets.size() > 1 ? "Delete selected assets..." : "Delete asset..."))
+                        request_asset_removal(t, im.idx);
                     ImGui::EndPopup();
                 }
                 if (ImGui::BeginDragDropSource()) {
@@ -5109,6 +5243,7 @@ class App {
         } else
             ImGui::TextDisabled("Local files  /  Indexed artwork  /  Stage composition");
         ImGui::End();
+        if (auto *t = tab()) removal_dialog(*t);
         help_share_dialogs();
         if (auto *t = tab()) { asset_dialogs(*t); save_group_dialog(*t); runtime_actors_window(*t); composite_dialog(*t); sprite_sheet_dialog(*t); floor_dialog(*t); mk3_layout_dialog(*t); floor_library_window(*t); }
         library_audit_window();
@@ -5999,7 +6134,7 @@ int run(int argc, char **argv) {
                 }
             }
             if (test_stage_editing || test_asset_tray || test_budget_overlay) {
-                if (frames >= (test_stage_editing ? 35 : 30)) app.running = false;
+                if (frames >= (test_stage_editing || test_asset_tray ? 35 : 30)) app.running = false;
                 continue;
             }
             if (frames == 4 && !test_asset_tools && !test_batch_import && !test_checks && !test_camera_checks && !test_help_share && !test_export_checks && !test_floors && !test_layout && !test_background && !test_palettes) {

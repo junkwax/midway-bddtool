@@ -94,16 +94,22 @@ std::vector<Issue> Document::validate() const {
             // Check both the Assets preview and every distinct placed palette variant.
             palette_uses.emplace(std::make_pair((int)i, default_palette), object);
         }
-        if (im.w > BDD_CORE_MK2_RUNTIME_WIDEST_BLOCK)
+        if (im.w > BDD_CORE_MK2_RUNTIME_WIDEST_BLOCK) {
             add(IssueGroup::Load2, object != 0, label + "width exceeds MK2's 250-pixel scan window",
                 "Review trim/split proposals in Optimize. A wide block may disappear during game scrolling.", object, (int)i);
-        if (im.w % BDD_CORE_MK2_BG_WIDTH_ALIGN)
+            issues.back().repair_canvas = true;
+        }
+        if (im.w % BDD_CORE_MK2_BG_WIDTH_ALIGN) {
             add(IssueGroup::Load2, object != 0, label + "width is not a multiple of 4",
                 "Prepare artwork with a width divisible by 4 before game export; LOAD2 can shear tight rows. Save does not pad pixels.", object, (int)i);
+            issues.back().repair_canvas = true;
+        }
         auto bytes = bdd_core_load2_estimated_block_bytes(im.pix.data(), im.w, im.h, nullptr);
-        if (bytes > BDD_CORE_MK2_LOAD2_MAX_DATA_BYTES)
+        if (bytes > BDD_CORE_MK2_LOAD2_MAX_DATA_BYTES) {
             add(IssueGroup::Load2, false, label + "uncompressed estimate " + std::to_string(bytes) + " B exceeds LOAD2's 65500 B block budget",
                 "Review subdivision/BPP savings in Optimize and check the actual packed build size; this estimate excludes compression.", object, (int)i);
+            issues.back().repair_canvas = true;
+        }
         for (auto it = palette_uses.lower_bound({(int)i, -1}); it != palette_uses.end() && it->first.first == (int)i; ++it) {
             int pal = it->first.second;
             if (pal < 0 || pal >= (int)data.palettes.size()) continue;

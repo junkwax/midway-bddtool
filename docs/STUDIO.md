@@ -27,12 +27,24 @@ the configured bddtool build version so screenshots and test builds are identifi
   dragging empty space makes a selection rectangle.
 - Select a **layer row in the tree**, then drag its artwork to move the layer
   as a unit. Select an individual child to move one piece.
+- Right-click a layer and choose **Rename layer**, then enter a display name
+  in the inspector and press Enter. The name stays in the local layout so
+  existing game module references keep working. **Duplicate layer** creates a
+  new module with independent placements that share the original artwork.
+  The copy needs its own runtime binding for game export.
+- Drop a tree placement on a layer heading or one of its children to move
+  the selection. Dropping an outlying placement onto its own layer expands
+  the module to include it. Custom layouts with fixed bounds reject moves
+  that would require expansion. Dropping an asset thumbnail on a layer row
+  creates a placement at the layer origin.
 - Drag a thumbnail from the asset tray into the selected layer. Import accepts
   PNG, TGA, BMP and selected IMG artwork. Raster imports use transparency below
   alpha 128 and exact RGB555 colors. IMG imports preserve indexed palettes.
 - Use arrow keys for one-pixel nudges, Shift+arrows for ten pixels. Hold Shift
   during a drag to constrain movement to one axis. Ctrl+D duplicates selected
-  artwork; Delete removes it.
+  artwork. Delete removes selected placements while keeping the artwork in
+  Assets. Right-click a placement on the canvas or in the tree and choose
+  **Remove placement** to remove just that instance.
 - Use the wheel to zoom around the pointer, including below 100%. Middle-drag
   or Space-drag pans. **Fit** / Ctrl+0 frames the stage or camera.
 - Snap is enabled initially. Alt temporarily disables it during a drag.
@@ -46,6 +58,18 @@ the configured bddtool build version so screenshots and test builds are identifi
 
 The canvas renders and picks the same live document. It does not draw an
 external BLKS table while editing a different set of placements.
+
+## Delete assets
+
+Select thumbnails in **Assets** and press Delete, or use **Delete assets...**
+in the tray. Ctrl-click toggles individual assets and Shift-click selects a
+range. You can also right-click a thumbnail. The confirmation lists image IDs
+and names and counts all affected placements, including hidden ones.
+Deleting removes those images and their placements together. Ctrl+Z restores
+the entire batch. Locked placements and saved groups must be resolved first.
+
+Surviving image IDs and palettes stay intact. Imported source files are
+untouched. Check external animation and game references before saving.
 
 ## Import and edit artwork
 
@@ -652,9 +676,17 @@ storage/IDs, palette counts and pixel-index ranges (including alternate placed
 palettes), runtime bindings, and LOAD2 width/capacity constraints. Repeated
 placements share image-level findings. Open artwork or inspect the affected
 palette directly; Locate placement selects and frames the piece in Stage.
-Checks include hidden/unplaced art and refresh after edits/undo. They do not
-repair files or establish in-game equivalence. See the [workflow decisions](ASSET_TOOL_MIGRATION.md)
-for exact coverage and remaining diagnostics.
+Checks include hidden and unplaced artwork and refresh after edits or undo.
+
+In **Stage > Checks** or **Build & Check**, choose **Auto-fix canvas** for
+one image or **Auto-fix all canvases** for the entire document, including
+filtered findings. Each click creates at most one undo step. The editor adds
+transparent columns to reach a multiple of four and adjusts flipped placements.
+If necessary it trims transparent margins to fit the 250-pixel scan window
+and 65,500-byte estimate. Locked artwork, saved group members, animation
+anchors and images that require cutting visible pixels stay unchanged.
+Review remaining findings before saving. Verify the packed build and gameplay
+separately.
 
 **Scan camera range** adds sampled object/palette pressure and horizontal gaps
 to the same findings list. Expand **Camera range and assumptions** to adjust X/Y

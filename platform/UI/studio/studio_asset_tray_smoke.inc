@@ -21,6 +21,11 @@ struct AssetTraySmoke {
         if (frame == 15) io.AddKeyEvent(ImGuiMod_Ctrl, false);
         if (frame == 17) move(app.smoke_sheet_button);
         if (frame == 22) move(app.smoke_sheet_export);
+        if (frame == 26) app.page = 1;
+        if (frame == 27 || frame == 28) io.AddKeyEvent(ImGuiKey_Delete, frame == 27);
+        if (frame == 29 || frame == 30) move(app.smoke_delete_assets);
+        if (frame == 30 || frame == 31) io.AddMouseButtonEvent(0, frame == 30);
+        if (frame == 33) app.tab()->document.undo();
         if (frame == 2 || frame == 7 || frame == 10 || frame == 13 || frame == 18 || frame == 23)
             io.AddMouseButtonEvent(0, true);
         if (frame == 4 || frame == 8 || frame == 11 || frame == 14 || frame == 19 || frame == 24)
@@ -40,8 +45,12 @@ struct AssetTraySmoke {
             ok = stbi_info(png.u8string().c_str(), &w, &h, &channels) &&
                  w == 264 && h == 164 && channels == 4 && !fs::exists(png.replace_extension(".json"));
         }
+        if (frame == 29) ok = t.document.image(1) && t.document.image(3);
+        if (frame == 32) ok = !t.document.image(1) && t.document.image(2) && !t.document.image(3) &&
+                              t.document.state().objects.size() == 4 && t.selected_assets.empty();
+        if (frame == 34) ok = t.document.image(1) && t.document.image(3) && t.document.state().objects.size() == 18;
         if (!ok) std::fprintf(stderr, "Asset tray UI failed at frame %d: %s\n", frame, app.error.c_str());
-        if (frame == 29) std::fprintf(stderr, "Asset tray UI: resize, range and toggle selection, and PNG sheet export passed.\n");
+        if (frame == 34 && ok) std::fprintf(stderr, "Asset tray UI: resize, range and toggle selection, PNG sheet export, confirmed deletion and undo passed.\n");
         return ok;
     }
 };

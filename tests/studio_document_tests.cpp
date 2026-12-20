@@ -119,6 +119,88 @@ void resize_tests(const std::filesystem::path &root) {
     require(!doc.resize_artwork(layer, 448, 80, error) && doc.state().revision == revision,
             "A locked resize changed the document");
 }
+void asset_removal_tests(const std::filesystem::path &root) {
+    auto demo = Document::demo();
+    std::string error;
+    const auto path = (root / "delete-assets.BDB").u8string();
+    require(demo.save(path, error), error);
+    Document d;
+    require(d.load(path, error), error);
+    const auto &s = d.state();
+    auto bank = s.assets;
+    const auto first = s.objects.front().id;
+    require(d.erase({first}) && d.image(1) && d.undo(), "Removing placement lost its artwork");
+    require(!d.erase_assets({1}, false, error) && s.assets == bank, "Deleted referenced artwork silently");
+    require(d.set_plane_flags(0, false, true) && !d.erase_assets({1, 2}, true, error) &&
+            s.assets == bank && d.undo(), "Locked placement failed to protect batch");
+    require(d.add_group({first, s.objects[1].id}, "Wall", error), error);
+    require(!d.erase_assets({1}, true, error) && d.undo(), "Saved group lost its asset");
+    require(d.erase_assets({1, 3}, true, error), error);
+    require(s.objects.size() == 4 && !d.image(1) && d.image(2) && !d.image(3) &&
+            s.assets->metadata.size() == 1 && s.assets->metadata.front().idx == 2 &&
+            s.assets->default_palettes.size() == 1 && s.assets->original_metadata_count == 1 &&
+            s.assets->original_metadata.find("IMG\t1\t") == std::string::npos, "Asset tables out of sync");
+    require(d.undo() && s.assets == bank && d.object(first) && d.redo(), "Asset undo/redo failed");
+    Document reopened;
+    require(d.save(path, error) && reopened.load(path, error), error);
+    require(reopened.image(2) && reopened.state().objects.size() == 4 &&
+            reopened.state().assets->data.images.size() == 1, "Deleted artwork returned on load");
+    require(d.erase_assets({2}, true, error) && s.objects.empty() && s.assets->data.images.empty(), error);
+    require(d.save(path, error) && reopened.load(path, error), error);
+    require(reopened.state().assets->data.images.empty(), "Empty bank did not round-trip");
+}
+void repair_and_layer_tests(const std::filesystem::path &root) {
+    auto d = Document::demo();
+    auto &state = const_cast<State &>(d.state());
+    auto bank = std::make_shared<AssetBank>(*state.assets);
+    state.assets = bank;
+    auto &im = bank->data.images[0];
+    im.w = 187; im.h = 90; im.pix.assign(187 * 90, 1);
+    im.pix[187] = 2;
+    auto &wide = bank->data.images[1];
+    wide.w = 251; wide.h = 8; wide.pix.assign(251 * 8, 0);
+    wide.pix[4] = wide.pix[247] = 2;
+    auto &large = bank->data.images[2];
+    large.w = 240; large.h = 2400; large.pix.assign(240 * 2400, 0);
+    large.pix[0] = 3;
+    state.objects[0].object.wx |= 0x10;
+    const auto first = state.objects.front().id;
+    const auto x = d.object(first)->object.depth;
+    std::string report;
+    require(d.repair_canvases(-1, report) == 3, report);
+    require(d.image(1)->w == 188 && d.image(1)->pix[187] == 0 && d.image(1)->pix[188] == 2 &&
+            d.object(first)->object.depth == x - 1 && state.objects[1].object.depth == 128,
+            "Alignment changed flipped or shared pixels");
+    require(d.image(2)->w == 244 && d.image(3)->h == 1, "Transparent margins not trimmed");
+    for (const auto &issue : d.validate()) require(!issue.repair_canvas, issue.message);
+    require(d.undo() && state.assets == bank && d.object(first)->object.depth == x, "Batch undo failed");
+    wide.pix.front() = wide.pix.back() = 3;
+    require(!d.repair_canvases(1, report) && state.assets == bank, "Visible pixels cropped");
+    require(d.repair_canvases(0, report) == 1 && d.image(2)->w == 251, "Individual repair changed other assets");
+
+    auto stage = Document::demo();
+    const auto &s = stage.state();
+    const auto id = s.objects.front().id;
+    stage.move({id}, -42, -55);
+    require(stage.assign_plane({id}, 0), "Same-layer drop failed to expand bounds");
+    require(stage.assign_plane({id}, 1), "Layer drop failed");
+    auto pos = *stage.object(id);
+    auto layer = s.planes[1];
+    require(bdd_core_object_fits_module(&pos.object, &layer.source, stage.image(1)->w, stage.image(1)->h)
+            && pos.object.depth + layer.x - layer.source.x1 == -42, "Drop moved artwork or left it outside");
+    size_t count = s.objects.size();
+    int copy = stage.add_plane(1);
+    require(copy == 3 && s.objects.size() == count + 5 && s.objects[count].id != id &&
+            s.objects[count].plane == copy && !s.planes[copy].bound &&
+            s.planes[copy].name != layer.name, "Layer copy missing independent placements");
+    require(stage.undo() && s.objects.size() == count && stage.redo(), "Layer copy undo/redo failed");
+    require(stage.set_plane(copy, "Second pillars", layer.x, layer.y, layer.scroll), "Rename failed");
+    auto path = (root / "layer-copy.BDB").u8string();
+    Document reopened;
+    require(stage.save(path, report) && reopened.load(path, report), report);
+    require(reopened.state().planes[copy].name == "Second pillars" &&
+            reopened.state().objects[count].plane == copy, "Layer copy changed on reload");
+}
 int main(int argc, char **argv) {
     try {
         namespace fs = std::filesystem;
@@ -126,6 +208,8 @@ int main(int argc, char **argv) {
         fs::path root = argv[1];
         fs::create_directories(root);
         validation_tests();
+        repair_and_layer_tests(root);
+        asset_removal_tests(root);
         resize_tests(root);
         {
             auto bg = Document::demo(); std::string error;

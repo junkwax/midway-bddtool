@@ -31,6 +31,19 @@
         t.source = false; t.solo = -1; t.camera_preview = true;
         t.camera = issue.camera; t.fit = true; page = 0;
     }
+    void canvas_fix_button(Tab &t, int slot = -1) {
+        if (slot < 0 && std::none_of(t.check_issues.begin(), t.check_issues.end(),
+            [](const Issue &issue) { return issue.repair_canvas; })) return;
+        if (ImGui::SmallButton(slot < 0 ? "Auto-fix all canvases" : "Auto-fix canvas")) {
+            std::string report;
+            t.document.repair_canvases(slot, report);
+            toast(report);
+        }
+        if (slot < 0 && !smoke_dir.empty()) check_fix_point = item_center();
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Pad to a multiple of four or trim transparent margins to meet LOAD2 limits.\n"
+                              "Includes all uses, even hidden artwork. Undo restores the previous canvases.");
+    }
     void stage_checks_hud(Tab &t) {
         const auto &s = t.document.state();
         const std::string button = "Checks " + std::to_string(t.info_errors) + " / " +
@@ -49,6 +62,7 @@
         if (!smoke_dir.empty()) smoke_hud_findings = std::min<size_t>(3, t.check_issues.size());
         ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 430);
         ImGui::Text("%d errors  |  %d warnings", t.info_errors, t.info_warnings);
+        canvas_fix_button(t);
         if (t.check_issues.empty()) ImGui::TextDisabled("No current static findings");
         for (size_t i = 0; i < std::min<size_t>(3, t.check_issues.size()); ++i) {
             const auto &issue = t.check_issues[i];
@@ -58,6 +72,7 @@
                                "%s / %s", issue.error ? "Error" : "Review", issue_group_name(issue.group));
             ImGui::TextWrapped("%s", issue.message.c_str());
             ImGui::TextWrapped("%s", issue.next_step.c_str());
+            if (issue.repair_canvas) canvas_fix_button(t, issue.image_slot);
             if (issue.has_camera && ImGui::SmallButton("View camera")) {
                 view_issue_camera(t, issue);
                 ImGui::CloseCurrentPopup();
@@ -229,7 +244,8 @@
         }
         check_report_point = item_center();
         ImGui::SameLine(); ImGui::TextDisabled("(?)");
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Read-only findings include hidden artwork and unplaced assets.\nSave maintains counts, companions and backups, then verifies file readback.\nGame export prepares X-order on its own copy.");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Findings include hidden artwork and unplaced assets.\nSave maintains counts, companions and backups, then verifies file readback.\nGame export prepares X-order on its own copy.");
+        canvas_fix_button(t);
         ImGui::SetNextItemWidth(130);
         ImGui::Combo("##check-severity", &t.check_severity, "All severities\0Errors\0Warnings\0");
         ImGui::SameLine(); ImGui::SetNextItemWidth(170);
@@ -251,6 +267,7 @@
                                "%s / %s", issue.error ? "ERROR" : "REVIEW", issue_group_name(issue.group));
             ImGui::TextWrapped("%s", issue.message.c_str());
             ImGui::TextWrapped("%s", issue.next_step.c_str());
+            if (issue.repair_canvas) canvas_fix_button(t, issue.image_slot);
             if (issue.group == IssueGroup::Export) {
                 if (ImGui::SmallButton("Review game export")) t.jump_to_export = true;
                 if (shown == 1) export_review_point = item_center();

@@ -382,17 +382,19 @@ bool Document::replace_image(int id, int width, int height, const std::vector<ui
     begin("Replace artwork in place"); state_.assets = bank; touch(); commit(); error.clear(); return true;
 }
 
-bool Document::resize_image_canvas(int id, int left, int top, int right, int bottom,
-                                   std::string &error) {
-    error.clear(); size_t slot = 0; const auto *im = image(id, &slot);
-    if (active_ || !im) { error = "Artwork is unavailable or another edit is unfinished."; return false; }
+static bool resized_canvas(const AssetBank &bank, size_t slot, int left, int top, int right, int bottom,
+                           BddCoreImage &next, std::string &error) {
+    const auto *im = &bank.data.images[slot];
+    if (im->w < 1 || im->h < 1 || im->pix.size() != size_t(im->w) * im->h) {
+        error = "Invalid source pixels."; return false;
+    }
     if (!left && !top && !right && !bottom) { error = "Canvas edges are unchanged."; return false; }
     int width = im->w + left + right, height = im->h + top + bottom;
     if (width <= 0 || height <= 0 || width > 4096 || height > 4096 || uint64_t(width) * height > 16000000) {
         error = "Resulting canvas exceeds 4096 pixels or 16 million pixels."; return false;
     }
-    if (slot < state_.assets->metadata.size()) {
-        const auto &m = state_.assets->metadata[slot];
+    if (slot < bank.metadata.size()) {
+        const auto &m = bank.metadata[slot];
         if (m.anix || m.aniy || m.anix2 || m.aniy2 || m.aniz2 || m.frm || m.opals || m.pttblnum || m.lod_ref) {
             error = "Artwork carries animation or LOD anchors; canvas resizing is disabled to preserve them."; return false;
         }
@@ -409,13 +411,99 @@ bool Document::resize_image_canvas(int id, int left, int top, int right, int bot
         if (nx >= 0 && ny >= 0 && nx < width && ny < height)
             pixels[size_t(ny) * width + nx] = im->pix[size_t(y) * im->w + x];
     }
+    next = *im;
+    next.w = width; next.h = height; next.pix = std::move(pixels);
+    return true;
+}
+static void offset_canvas(BddCoreObject &object, int left, int top, int right, int bottom) {
+    object.depth -= (object.wx & 0x10) ? right : left;
+    object.sy -= (object.wx & 0x20) ? bottom : top;
+}
+bool Document::resize_image_canvas(int id, int left, int top, int right, int bottom,
+                                   std::string &error) {
+    error.clear(); size_t slot = 0; const auto *im = image(id, &slot);
+    if (active_ || !im) { error = "Artwork is unavailable or another edit is unfinished."; return false; }
+    BddCoreImage next;
+    if (!resized_canvas(*state_.assets, slot, left, top, right, bottom, next, error)) return false;
     auto bank = std::make_shared<AssetBank>(*state_.assets);
-    auto &next = bank->data.images[slot]; next.w = width; next.h = height; next.pix = std::move(pixels);
+    bank->data.images[slot] = std::move(next);
     begin(left < 0 || top < 0 || right < 0 || bottom < 0 ? "Trim transparent canvas" : "Pad artwork canvas");
-    for (auto &p : state_.objects) if (p.object.ii == id) {
-        p.object.depth += (p.object.wx & 0x10) ? -right : -left;
-        p.object.sy += (p.object.wx & 0x20) ? -bottom : -top;
-    }
+    for (auto &p : state_.objects) if (p.object.ii == id)
+        offset_canvas(p.object, left, top, right, bottom);
     state_.assets = bank; touch(); commit(); error.clear(); return true;
+}
+
+int Document::repair_canvases(int slot, std::string &report) {
+    if (active_ || !state_.assets) { report = "Finish the current edit first."; return 0; }
+    std::set<int> slots;
+    for (const auto &issue : validate())
+        if (issue.repair_canvas && (slot == -1 || issue.image_slot == slot)) slots.insert(issue.image_slot);
+    if (slots.empty()) { report = "No canvas issues to fix."; return 0; }
+
+    auto bank = std::make_shared<AssetBank>(*state_.assets);
+    int fixed = 0;
+    std::string reason;
+    begin("Fix LOAD2 artwork");
+    for (int i : slots) {
+        auto &im = bank->data.images[i];
+        const int id = im.idx;
+        bool protected_image = id < 0 || id > 65535 ||
+            std::count_if(bank->data.images.begin(), bank->data.images.end(),
+                          [&](const auto &other) { return other.idx == id; }) != 1;
+        for (const auto &group : state_.groups)
+            for (const auto &item : group.items) protected_image |= item.image == id;
+        for (const auto &p : state_.objects)
+            if (p.object.ii == id && !editable(p)) protected_image = true;
+        if (protected_image) { reason = "Check locks, saved groups and image IDs."; continue; }
+
+        constexpr int align = BDD_CORE_MK2_BG_WIDTH_ALIGN;
+        auto aligned = [align](int w) { return (w + align - 1) / align * align; };
+        // Prefer padding only. Trim transparent margins if padding would exceed either limit.
+        int left = 0, top = 0, right = aligned(im.w) - im.w, bottom = 0;
+        BddCoreImage next;
+        std::string failure;
+        auto fits = [&]() {
+            failure = "Visible artwork needs splitting in Optimize.";
+            if (im.w + left + right > BDD_CORE_MK2_RUNTIME_WIDEST_BLOCK) return false;
+            if (!resized_canvas(*bank, i, left, top, right, bottom, next, failure)) return false;
+            return bdd_core_load2_estimated_block_bytes(next.pix.data(), next.w, next.h, nullptr)
+                <= BDD_CORE_MK2_LOAD2_MAX_DATA_BYTES;
+        };
+        if (!fits()) {
+            int x1 = im.w, y1 = im.h, x2 = 0, y2 = 0;
+            for (int y = 0; y < im.h; ++y) for (int x = 0; x < im.w; ++x)
+                if (im.pix[size_t(y) * im.w + x]) {
+                    x1 = std::min(x1, x); y1 = std::min(y1, y);
+                    x2 = std::max(x2, x + 1); y2 = std::max(y2, y + 1);
+                }
+            if (!x2) { x1 = y1 = 0; x2 = y2 = 1; }
+            int width = aligned(x2 - x1);
+            left = -std::min(x1, std::max(0, im.w - width));
+            right = width - im.w - left;
+            top = -y1; bottom = y2 - im.h;
+            if (!fits()) { reason = failure; continue; }
+        }
+        bool safe = true;
+        for (const auto &p : state_.objects) if (p.object.ii == id) {
+            auto o = p.object;
+            offset_canvas(o, left, top, right, bottom);
+            if (p.plane < 0 || p.plane >= (int)state_.planes.size() ||
+                (!state_.runtime_profile.empty() &&
+                 !bdd_core_object_fits_module(&o, &state_.planes[p.plane].source, next.w, next.h)))
+                safe = false;
+        }
+        if (!safe) { reason = "Review layer assignments and fixed module bounds."; continue; }
+        for (auto &p : state_.objects) if (p.object.ii == id) {
+            offset_canvas(p.object, left, top, right, bottom);
+            include_in_plane(p, next);
+        }
+        im = std::move(next);
+        ++fixed;
+    }
+    if (fixed) { state_.assets = bank; touch(); }
+    commit();
+    report = "Fixed " + std::to_string(fixed) + " of " + std::to_string(slots.size()) + " images.";
+    if (fixed < (int)slots.size()) report += " " + reason;
+    return fixed;
 }
 } // namespace studio

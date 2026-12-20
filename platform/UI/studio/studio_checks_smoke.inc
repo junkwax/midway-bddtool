@@ -11,6 +11,8 @@ struct ChecksSmoke {
             auto &s = const_cast<State &>(t.document.state());
             auto bank = std::make_shared<AssetBank>(*s.assets);
             auto &im = bank->data.images.front(); im.w = 252; im.pix.resize(size_t(im.w) * im.h, 1);
+            for (int y = 0; y < im.h; ++y)
+                std::fill_n(im.pix.begin() + y * im.w + 248, 4, 0);
             s.assets = bank; original = bank; s.planes.back().bound = false;
             target = s.objects.front().id; was_dirty = t.document.dirty(); app.page = 2;
         }
@@ -30,14 +32,17 @@ struct ChecksSmoke {
         }
         if (frame == 19 || frame == 20) move(app.check_report_point);
         if (frame == 20 || frame == 21) io.AddMouseButtonEvent(0, frame == 20);
-        if (frame == 23) t.document.erase({target});
+        if (frame == 22 || frame == 23) move(app.check_fix_point);
+        if (frame == 23 || frame == 24) io.AddMouseButtonEvent(0, frame == 23);
         if (frame == 25) t.document.undo();
         if (frame == 27) app.page = 0;
         if (frame == 28 || frame == 29) move(app.smoke_stage_checks);
         if (frame == 29 || frame == 30) io.AddMouseButtonEvent(0, frame == 29);
     }
     bool check(App &app, int frame) {
-        auto &t = *app.tab(); bool ok = app.error.empty() && t.document.state().assets == original;
+        auto &t = *app.tab(); bool ok = app.error.empty();
+        if (frame == 24) ok &= t.document.state().assets->data.images.front().w == 248;
+        else ok &= t.document.state().assets == original;
         if (frame == 1) ok &= t.info_errors == 1 && t.info_warnings >= 1;
         if (frame == 5) {
             ok &= app.page == 0 && t.selected == std::vector<ObjectId>{target} && !t.camera_preview && !t.source && !t.focus_object;
@@ -56,12 +61,12 @@ struct ChecksSmoke {
             const char *clipboard = ImGui::GetClipboardText();
             ok &= clipboard && std::string(clipboard).find("250-pixel") != std::string::npos;
         }
-        if (frame == 24 || frame == 26) ok &= t.check_revision == t.document.state().revision;
+        if (frame == 26) ok &= t.check_revision == t.document.state().revision;
         if (frame == 26) ok &= t.document.dirty() == was_dirty;
         if (frame == 31) ok &= app.smoke_hud_findings == 3;
         if (!ok) std::fprintf(stderr, "Checks UI failed at frame %d: %s (errors %d, warnings %d, visible %d, page %d)\n",
             frame, app.error.c_str(), t.info_errors, t.info_warnings, app.check_visible_count, app.page);
-        if (frame == 31 && ok) std::fprintf(stderr, "Checks UI: filters, locate framing, artwork navigation, report, undo cache and Stage HUD passed at 900x640.\n");
+        if (frame == 31 && ok) std::fprintf(stderr, "Checks UI: filters, locate framing, artwork navigation, report, canvas repair, undo cache and Stage HUD passed at 900x640.\n");
         return ok;
     }
 };

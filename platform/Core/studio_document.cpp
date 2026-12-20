@@ -541,22 +541,43 @@ bool Document::set_object(ObjectId id, int x, int y, int palette, bool fx, bool 
     commit();
     return true;
 }
+// Expand the module at both ends without changing the stage transform of any placement.
+// Overlaps are repacked by export_stage. Custom layouts have fixed source rectangles.
+bool Document::include_in_plane(const Placement &p, const BddCoreImage &im) {
+    auto &plane = state_.planes[p.plane];
+    auto &m = plane.source;
+    if (bdd_core_object_fits_module(&p.object, &m, im.w, im.h)) return true;
+    if (!state_.runtime_profile.empty()) return false;
+    int x1 = std::min(m.x1, p.object.depth), y1 = std::min(m.y1, p.object.sy);
+    plane.x += x1 - m.x1;
+    plane.y += y1 - m.y1;
+    m.x1 = x1; m.y1 = y1;
+    m.x2 = std::max(m.x2, p.object.depth + im.w - 1);
+    m.y2 = std::max(m.y2, p.object.sy + im.h - 1);
+    touch();
+    return true;
+}
 bool Document::assign_plane(const std::vector<ObjectId> &ids, int target) {
     if (active_ || target < 0 || target >= (int)state_.planes.size() || state_.planes[target].locked)
         return false;
     begin("Assign layer");
-    const auto &dest = state_.planes[target];
+    auto &dest = state_.planes[target];
     for (auto &p : state_.objects)
-        if (selected(ids, p.id) && editable(p) && p.plane != target) {
-            if (p.plane >= 0 && p.plane < (int)state_.planes.size()) {
-                const auto &old = state_.planes[p.plane];
-                p.object.depth += old.x - old.source.x1;
-                p.object.sy += old.y - old.source.y1;
+        if (selected(ids, p.id)) {
+            const auto *im = image(p.object.ii);
+            if (!editable(p) || !im) { cancel(); return false; }
+            if (p.plane != target) {
+                if (p.plane >= 0 && p.plane < (int)state_.planes.size()) {
+                    const auto &old = state_.planes[p.plane];
+                    p.object.depth += old.x - old.source.x1;
+                    p.object.sy += old.y - old.source.y1;
+                }
+                p.object.depth += dest.source.x1 - dest.x;
+                p.object.sy += dest.source.y1 - dest.y;
+                p.plane = target;
+                touch();
             }
-            p.object.depth += dest.source.x1 - dest.x;
-            p.object.sy += dest.source.y1 - dest.y;
-            p.plane = target;
-            touch();
+            if (!include_in_plane(p, *im)) { cancel(); return false; }
         }
     bool ok = changed_;
     commit();
@@ -604,7 +625,7 @@ std::vector<ObjectId> Document::duplicate(const std::vector<ObjectId> &ids, int 
 bool Document::erase(const std::vector<ObjectId> &ids) {
     if (active_ || ids.empty())
         return false;
-    begin("Delete artwork");
+    begin("Remove placements");
     size_t n = state_.objects.size();
     state_.objects.erase(
         std::remove_if(state_.objects.begin(), state_.objects.end(),
@@ -616,8 +637,69 @@ bool Document::erase(const std::vector<ObjectId> &ids) {
     commit();
     return ok;
 }
+bool Document::erase_assets(const std::vector<int> &image_ids, bool remove_placements,
+                            std::string &error) {
+    error.clear();
+    if (active_ || !state_.assets || image_ids.empty()) {
+        error = "Finish the current edit and select artwork to delete.";
+        return false;
+    }
+    const std::set<int> ids(image_ids.begin(), image_ids.end());
+    std::set<int> found;
+    for (const auto &im : state_.assets->data.images)
+        if (ids.count(im.idx) && !found.insert(im.idx).second) {
+            error = "Duplicate image IDs make this selection ambiguous.";
+            return false;
+        }
+    if (found != ids) { error = "The selected artwork has changed."; return false; }
+    for (const auto &group : state_.groups)
+        for (const auto &item : group.items)
+            if (ids.count(item.image)) {
+                error = "Artwork is used by saved group: " + group.name + ". Remove the group first.";
+                return false;
+            }
+    for (const auto &p : state_.objects)
+        if (ids.count(p.object.ii) && (!remove_placements || !editable(p))) {
+            error = remove_placements ? "Unlock all affected placements and layers first."
+                                      : "Artwork is still placed on the stage.";
+            return false;
+        }
+
+    auto bank = std::make_shared<AssetBank>(*state_.assets);
+    auto &images = bank->data.images;
+    // Preserve image IDs. Only slot-indexed companion tables move with the surviving images.
+    for (size_t i = images.size(); i-- > 0;) {
+        if (!ids.count(images[i].idx)) continue;
+        images.erase(images.begin() + i);
+        if (i < bank->default_palettes.size()) bank->default_palettes.erase(bank->default_palettes.begin() + i);
+        if (i < bank->metadata.size()) bank->metadata.erase(bank->metadata.begin() + i);
+        if (i < bank->original_metadata_count) --bank->original_metadata_count;
+    }
+    // Keep unknown records and line endings, but prevent deleted metadata from
+    // resurfacing if an import reuses the same numeric ID.
+    const auto &raw = bank->original_metadata;
+    std::string retained;
+    for (size_t start = 0; start < raw.size();) {
+        size_t end = raw.find('\n', start);
+        end = end == std::string::npos ? raw.size() : end + 1;
+        unsigned id = 0;
+        if (raw.compare(start, 4, "IMG\t") != 0 ||
+            std::sscanf(raw.c_str() + start + 4, "%x", &id) != 1 || !ids.count((int)id))
+            retained.append(raw, start, end - start);
+        start = end;
+    }
+    bank->original_metadata = std::move(retained);
+    begin("Delete assets");
+    state_.objects.erase(std::remove_if(state_.objects.begin(), state_.objects.end(),
+        [&](const Placement &p) { return ids.count(p.object.ii) != 0; }), state_.objects.end());
+    state_.assets = bank;
+    touch();
+    commit();
+    return true;
+}
 ObjectId Document::place(int image_id, int palette, int plane, Point pos) {
-    if (!image(image_id) || plane < 0 || plane >= (int)state_.planes.size() ||
+    const auto *art = image(image_id);
+    if (!art || plane < 0 || plane >= (int)state_.planes.size() ||
         state_.planes[plane].locked || state_.objects.size() >= BDD_CORE_MAX_OBJECTS)
         return 0;
     if (palette < 0 || palette >= (int)state_.assets->data.palettes.size())
@@ -634,6 +716,7 @@ ObjectId Document::place(int image_id, int palette, int plane, Point pos) {
     p.object.sy = (int)std::round(pos.y) - layer.y + layer.source.y1;
     for (const auto &o : state_.objects)
         p.object.order = std::max(p.object.order, o.object.order + 1);
+    if (!include_in_plane(p, *art)) { cancel(); return 0; }
     state_.objects.push_back(p);
     state_.has_bdb = true;
     touch();
@@ -698,10 +781,23 @@ bool Document::set_plane_stack_position(int i, int to) {
     commit();
     return true;
 }
-int Document::add_plane() {
-    if (state_.planes.size() >= BDD_CORE_MAX_MODULES)
+int Document::add_plane(int duplicate_from) {
+    if (active_ || duplicate_from < -1 || duplicate_from >= (int)state_.planes.size() ||
+        state_.planes.size() >= BDD_CORE_MAX_MODULES)
         return -1;
-    begin("Add layer");
+    const bool duplicate = duplicate_from >= 0;
+    std::vector<Placement> copies;
+    int order = 0;
+    if (duplicate) {
+        if (!state_.runtime_profile.empty() || state_.planes[duplicate_from].locked ||
+            state_.planes.size() >= BDD_CORE_MK2_LOAD2_MAX_MODULES) return -1;
+        for (const auto &item : state_.objects) {
+            order = std::max(order, item.object.order + 1);
+            if (item.plane == duplicate_from) copies.push_back(item);
+        }
+        if (copies.size() + state_.objects.size() > BDD_CORE_MAX_OBJECTS) return -1;
+    }
+    begin(duplicate ? "Duplicate layer" : "Add layer");
     Plane p;
     int i = (int)state_.planes.size();
     p.rank = i;
@@ -717,6 +813,30 @@ int Document::add_plane() {
     p.source.x2 = 399;
     p.source.y1 = (i + 1) * 512;
     p.source.y2 = p.source.y1 + 253;
+    if (duplicate) {
+        const auto &src = state_.planes[duplicate_from];
+        p.x = src.x; p.y = src.y; p.scroll = src.scroll;
+        p.hidden = src.hidden;
+        p.source.x1 = src.source.x1; p.source.x2 = src.source.x2;
+        for (const auto &layer : state_.planes)
+            p.source.y1 = std::max(p.source.y1, layer.source.y2 + 1);
+        const int dy = p.source.y1 - src.source.y1;
+        p.source.y2 = src.source.y2 + dy;
+        for (int suffix = 1;; ++suffix) {
+            p.name = src.name.substr(0, 48) + " copy";
+            if (suffix > 1) p.name += " " + std::to_string(suffix);
+            if (std::none_of(state_.planes.begin(), state_.planes.end(),
+                [&](const Plane &other) { return lower(other.name) == lower(p.name); })) break;
+        }
+        for (auto &item : copies) {
+            item.id = next_id_++;
+            item.plane = i;
+            item.object.order = order++;
+            item.object.sy += dy;
+            item.runtime_dx = 0;
+            state_.objects.push_back(item);
+        }
+    }
     state_.planes.push_back(p);
     state_.has_bdb = true;
     touch();
